@@ -61,8 +61,10 @@ from store import (
     Store,
     account_expiry,
     clean_auth_cookies,
+    fingerprint_hash,
     min_expiry,
     needs_one_tap_renewal,
+    normalize_exit_ip,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -235,7 +237,9 @@ class AccountPoolManager:
                         self.busy_accounts.add(acc["id"])
                         return acc
 
-                live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
+                live = [a for a in self.store.accounts
+                        if (self.store.is_schedulable(a) if hasattr(self.store, "is_schedulable")
+                            else (a.get("enabled", True) and a.get("cookies")))]
                 if not live:
                     raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
                 if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
@@ -268,7 +272,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 def _bind_account_proxy(account: dict):
     """Pin the selected account's route for the whole operation, including retries."""
     if hasattr(engine, "_ensure_local"):
-        engine._ensure_local().proxy_snapshot = copy.deepcopy(account.get("proxy")) or None
+        local = engine._ensure_local()
+        local.proxy_snapshot = copy.deepcopy(account.get("proxy")) or None
+        fp = account.get("fingerprint")
+        local.fingerprint_snapshot = copy.deepcopy(fp) if isinstance(fp, dict) and fp else None
 
 
 def _clear_account_proxy():
@@ -276,6 +283,8 @@ def _clear_account_proxy():
         local = engine._ensure_local()
         if hasattr(local, "proxy_snapshot"):
             del local.proxy_snapshot
+        if hasattr(local, "fingerprint_snapshot"):
+            del local.fingerprint_snapshot
 
 
 def _account_proxy(account: dict):
@@ -455,8 +464,10 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         engine._last_http_renew[acc_id] = last_sync
         return acc
     try:
-        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=wake_vm,
-                                        **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
+        res = engine.renew_session_http(
+            acc["cookies"], acc.get("cookies_exp"), wake_vm=wake_vm,
+            proxy=_account_proxy(acc),
+            require_proxy=bool(getattr(CFG, "require_proxy", False)))
         engine._last_http_renew[acc_id] = now
         if res.get("cookies"):
             store.update_account(acc_id, cookies=res["cookies"],
@@ -466,9 +477,11 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
             ot_tag = " · 免密续签30天" if res.get("one_tap_renewed") else ""
             store.touch_keepalive(acc_id, True, f"会话正常{ot_tag} (VM: {res.get('vm_state') or 'RUNNING'})")
     except MuseAuthError as exc:
-        store.mark(acc_id, False, str(exc))
+        store.touch_keepalive(acc_id, False, str(exc))
         raise
-    except MuseProxyError:
+    except MuseProxyError as exc:
+        store.mark_state(acc_id, "proxy_error", str(exc))
+        store.touch_keepalive(acc_id, None, f"代理异常: {str(exc)[:200]}")
         raise
     except MuseSessionUnavailable as exc:
         _persist_session_cookies(acc_id, exc.cookies, exc.cookies_exp)
@@ -553,6 +566,14 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     last_exc = exc
                     if cur_id:
                         store.mark(cur_id, False, str(exc))
+                    engine.close_current_page()
+                    if yielded:
+                        break
+                except MuseProxyError as exc:
+                    last_exc = exc
+                    if cur_id:
+                        store.touch_keepalive(cur_id, None, f"代理异常: {str(exc)[:160]}")
+                        store.mark_state(cur_id, "proxy_error", str(exc))
                     engine.close_current_page()
                     if yielded:
                         break
@@ -732,6 +753,33 @@ class AccountRequest(BaseModel):
     batch: str | None = None          # 多行文本，每行一个账号
     expires: dict[str, int] = Field(default_factory=dict)   # cookie 名 -> 过期时间戳
     proxy: AccountProxy | None = None
+    # ---- 接入契约 v2（全部可选；旧客户端不传时行为不变）----
+    contract_version: int | None = None
+    profile_id: str = ""
+    registered_at: int | None = None
+    own_invite_code: str = ""
+    invite_max_count: int | None = None
+    exit_ip: str = ""
+    proxy_country: str = ""
+    proxy_session_id: str = ""
+    fingerprint: dict | None = None
+
+    @field_validator("profile_id", "own_invite_code", "proxy_country", "proxy_session_id")
+    @classmethod
+    def _strip_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("exit_ip")
+    @classmethod
+    def _clean_exit_ip(cls, value):
+        s = (value or "").strip() if isinstance(value, str) else ""
+        if not s:
+            return ""
+        import ipaddress
+        try:
+            return str(ipaddress.ip_address(s))
+        except ValueError:
+            raise ValueError("exit_ip 必须是合法的 IP 地址（IPv4/IPv6）") from None
 
 
 class AccountPatch(BaseModel):
@@ -1601,11 +1649,12 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
     """Book one failed attempt against its account and return the error to keep."""
     if isinstance(exc, MuseAuthError):
-        store.mark(cur_acc["id"], False, str(exc))
+        store.touch_keepalive(cur_acc["id"], False, str(exc))
         engine.close_current_page()
         return exc
     if isinstance(exc, MuseProxyError):
         store.touch_keepalive(cur_acc["id"], None, f"代理异常: {str(exc)[:160]}")
+        store.mark_state(cur_acc["id"], "proxy_error", str(exc))
         engine.close_current_page()
         return exc
     if isinstance(exc, MuseQuotaExhaustedError):
@@ -2588,44 +2637,217 @@ def list_accounts(_=Depends(auth)):
     return {"accounts": store.list_accounts(), "stats": store.stats()}
 
 
+def _require_proxy_mode() -> bool:
+    return bool(getattr(CFG, "require_proxy", False))
+
+
+def _ip_guard_mode() -> str:
+    guard = str(getattr(CFG, "ip_guard", "enforce") or "enforce").strip().lower()
+    return guard if guard in ("enforce", "warn", "off") else "enforce"
+
+
+def _apply_ip_guard(exit_ip: str, proxy_session_id: str,
+                    exclude_id: str | None = None) -> tuple[list[str], list[str]]:
+    """按 MUSE2API_IP_GUARD 检查出口 IP / 代理会话撞车。
+
+    enforce：有冲突直接 409（detail 含 ip_conflict）；warn：放行并在 warnings 给出 ip_conflict 告警；
+    off：不查。返回 (冲突账号 ID 列表, 告警文案列表)。
+    """
+    guard = _ip_guard_mode()
+    if guard == "off" or (not exit_ip and not proxy_session_id):
+        return [], []
+    conflicts = store.find_conflicts(exit_ip=exit_ip or "", proxy_session_id=proxy_session_id or "",
+                                     exclude_id=exclude_id)
+    parts: list[str] = []
+    ids: list[str] = []
+    if conflicts.get("exit_ip"):
+        parts.append(f"exit_ip {exit_ip} 与现有账号 {', '.join(conflicts['exit_ip'])} 相同")
+        ids.extend(conflicts["exit_ip"])
+    if conflicts.get("proxy_session_id"):
+        parts.append(f"proxy_session_id {proxy_session_id} 与现有账号 "
+                     f"{', '.join(conflicts['proxy_session_id'])} 相同")
+        ids.extend(conflicts["proxy_session_id"])
+    if not parts:
+        return [], []
+    ids = list(dict.fromkeys(ids))  # 同一账号同时撞 exit_ip 与 proxy_session_id 时只留一次
+    text = "ip_conflict: " + "；".join(parts)
+    if guard == "enforce":
+        raise HTTPException(409, text)
+    return ids, [text + "（MUSE2API_IP_GUARD=warn，已放行）"]
+
+
+def _wake_keepalive():
+    """POST /admin/accounts 成功后立刻唤醒保活循环（无运行中事件循环时安全 no-op）。
+
+    POST 路由在线程池里执行，所以优先用 loop.call_soon_threadsafe 唤醒等待中的 _keepalive_loop。
+    """
+    try:
+        loop = getattr(KEEPALIVE_WAKE, "_loop", None)
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(KEEPALIVE_WAKE.set)
+        else:
+            KEEPALIVE_WAKE.set()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@app.get("/admin/meta")
+def admin_meta(_=Depends(auth)):
+    """接入契约 v2 能力探测：注册端按此判断服务端是否支持扩展字段、幂等导入等。"""
+    version = str(getattr(app, "version", "") or "unknown")
+    try:
+        local_version = _read_local_version().get("version")
+        if local_version:
+            version = str(local_version)
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "name": "muse2api",
+        "version": version,
+        "contract_version": 2,
+        "capabilities": {
+            "account_extras": True,
+            "idempotent_profile": True,
+            "invite_sync": False,
+            "leak_check": True,
+            "require_proxy": _require_proxy_mode(),
+            "fingerprint_emulation": True,
+        },
+    }
+
+
 @app.post("/admin/accounts")
 def add_account(req: AccountRequest, _=Depends(auth)):
+    require_proxy = _require_proxy_mode()
     proxy = req.proxy.configuration() if req.proxy else None
-    added: list[dict] = []
-    seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
-
-    if req.batch:
-        for label, cookies in parse_batch(req.batch):
-            acc = store.add_account(cookies, label)
-            seen.append(cookies)
-            added.append({"id": acc["id"], "label": acc["label"],
-                          "cookie_count": len(cookies),
-                          "expires_at": acc.get("expires_at")})
-
+    if require_proxy and not proxy:
+        raise HTTPException(
+            400, "proxy_required: 强制代理模式（MUSE2API_REQUIRE_PROXY=1）下必须为该账号提供有效的 proxy")
+    batch_items = parse_batch(req.batch) if req.batch else []
     cookies = dict(req.cookies)
     if req.cookie_header:
         cookies.update(parse_cookie_text(req.cookie_header))
-    if cookies:
-        acc = store.add_account(cookies, req.label, cookies_exp=req.expires)
+    if not batch_items and not cookies:
+        raise HTTPException(400, "未解析到任何 cookie，请检查格式")
+
+    now = int(time.time())
+    extras = {
+        "contract_version": req.contract_version,
+        "profile_id": req.profile_id or "",
+        "registered_at": req.registered_at,
+        "own_invite_code": req.own_invite_code or "",
+        "invite_max_count": req.invite_max_count,
+        "exit_ip": normalize_exit_ip(req.exit_ip),
+        "proxy_country": req.proxy_country or "",
+        "proxy_session_id": req.proxy_session_id or "",
+        "fingerprint": (copy.deepcopy(req.fingerprint)
+                        if isinstance(req.fingerprint, dict) and req.fingerprint else None),
+    }
+    added: list[dict] = []
+    seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
+    warnings: list[str] = []
+    conflict_ids: list[str] = []
+    deduped = False
+
+    # 幂等：非空 profile_id 命中已有账号时不再新建，只刷新凭据/台账，保留保活、额度、用量与状态
+    existing = None
+    if extras["profile_id"] and cookies:
+        with ACCOUNT_POOL.cond:
+            existing = store.find_by_profile_id(extras["profile_id"])
+            if existing is not None and existing["id"] in ACCOUNT_POOL.busy_accounts:
+                raise HTTPException(409, "该 profile_id 对应账号正在执行任务或检测，请稍后再试")
+
+    if existing is not None:
+        aid = existing["id"]
+        updates: dict = {"cookies": cookies, "cookies_exp": dict(req.expires or {}),
+                         "expiry_anchor": now}
+        if req.label:
+            updates["label"] = req.label
+        old_proxy = existing.get("proxy") or {}
+        if proxy:
+            updates["proxy"] = proxy
+            if proxy != old_proxy:
+                # 幂等重放只刷新代理与「经该代理才成立」的证明缓存；last_keepalive/quota/
+                # use_count/ok/state 等运行态按契约保留（若新代理不通，下一轮保活会经新代理复核并置 proxy_error）。
+                updates.update(proxy_bound_at=now, proxy_status={})
+                engine._last_http_renew.pop(aid, None)
+        _PROXY_TEST_RECEIPTS.pop(aid, None)
+        if extras["proxy_session_id"] and extras["proxy_session_id"] != (existing.get("proxy_session_id") or ""):
+            updates["proxy_bound_at"] = now
+        conflict_ids, guard_warnings = _apply_ip_guard(
+            extras["exit_ip"], extras["proxy_session_id"], exclude_id=aid)
+        warnings.extend(guard_warnings)
+        if extras["fingerprint"] is not None:
+            updates["fingerprint"] = extras["fingerprint"]
+            updates["fingerprint_hash"] = fingerprint_hash(extras["fingerprint"])
+        for key in ("contract_version", "profile_id", "registered_at", "own_invite_code",
+                    "invite_max_count", "exit_ip", "proxy_country", "proxy_session_id"):
+            if extras[key] not in (None, ""):
+                updates[key] = extras[key]
+        acc = store.update_account(aid, **updates)
         seen.append(cookies)
-        added.append({"id": acc["id"], "label": acc["label"],
-                      "cookie_count": len(cookies),
-                      "expires_at": acc.get("expires_at")})
+        added.append({"id": aid, "label": acc["label"],
+                      "cookie_count": len(acc.get("cookies") or {}),
+                      "expires_at": acc.get("expires_at"), "deduped": True})
+        deduped = True
+    else:
+        conflict_ids, guard_warnings = _apply_ip_guard(extras["exit_ip"], extras["proxy_session_id"])
+        warnings.extend(guard_warnings)
+        if require_proxy and not extras["exit_ip"]:
+            warnings.append(
+                "exit_ip_missing: 强制代理模式下未提供 exit_ip，已先按缺失记录；"
+                "请随后调用 /admin/accounts/{id}/proxy/check 绑定实际出口 IP")
+        for label, bcookies in batch_items:
+            acc = store.add_account(bcookies, label, proxy=proxy)
+            seen.append(bcookies)
+            added.append({"id": acc["id"], "label": acc["label"],
+                          "cookie_count": len(bcookies),
+                          "expires_at": acc.get("expires_at"), "deduped": False})
+        if cookies:
+            acc = store.add_account(
+                cookies, req.label, cookies_exp=req.expires, proxy=proxy,
+                contract_version=extras["contract_version"],
+                profile_id=extras["profile_id"],
+                registered_at=extras["registered_at"],
+                own_invite_code=extras["own_invite_code"],
+                invite_max_count=extras["invite_max_count"],
+                exit_ip=extras["exit_ip"],
+                proxy_country=extras["proxy_country"],
+                proxy_session_id=extras["proxy_session_id"],
+                proxy_bound_at=now if (proxy or extras["proxy_session_id"]) else None,
+                fingerprint=extras["fingerprint"])
+            seen.append(cookies)
+            added.append({"id": acc["id"], "label": acc["label"],
+                          "cookie_count": len(cookies),
+                          "expires_at": acc.get("expires_at"), "deduped": False})
 
     if not added:
         raise HTTPException(400, "未解析到任何 cookie，请检查格式")
 
-    if proxy:
-        for account in added:
-            store.update_account(account["id"], proxy=proxy)
+    if conflict_ids:
+        # MUSE2API_IP_GUARD=warn 放行时把冲突写入 ip_history 留痕（enforce 已在上面 409 拒绝）
+        entry = {"at": now, "event": "ip_conflict_warn",
+                 "exit_ip": extras["exit_ip"] or None,
+                 "proxy_session_id": extras["proxy_session_id"] or None,
+                 "conflict_with": list(conflict_ids)}
+        for item in added:
+            store.append_ip_history(item["id"], entry)
 
     # 只要有一个账号把核心 cookie 凑齐就算通过（批量时按整体判断）
     missing = [n for n in ESSENTIAL_COOKIES
                if not any(n in c for c in seen)]
+    parts = ([f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"]
+             if missing else [])
+    parts.extend(warnings)
+    _wake_keepalive()
     return {"added": added, "count": len(added),
             "essential_missing": missing,
-            "warning": (f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"
-                        if missing else "")}
+            "warning": "；".join(parts),
+            "contract_version": 2,
+            "deduped": deduped,
+            "isolation": {"ok": True,
+                          "exit_ip": extras["exit_ip"] or None,
+                          "ip_conflict_with": conflict_ids or None}}
 
 
 # One short-lived receipt per account; credentials are represented only by a hash.
@@ -2646,7 +2868,18 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
         if not existing:
             raise HTTPException(404, "账号不存在")
         changes = {"label": req.label, "enabled": req.enabled}
+        if req.enabled is not None and bool(req.enabled) != bool(existing.get("enabled", True)):
+            now_ts = int(time.time())
+            if req.enabled:
+                if existing.get("state") == "disabled":
+                    changes.update(state="healthy" if existing.get("ok") is True else "imported",
+                                   state_reason="", state_at=now_ts)
+            else:
+                changes.update(state="disabled", state_reason="管理员禁用", state_at=now_ts)
         if "proxy" in req.model_fields_set:
+            if req.proxy is None and _require_proxy_mode():
+                raise HTTPException(
+                    400, "proxy_required: 强制代理模式（MUSE2API_REQUIRE_PROXY=1）下不允许清除账号代理")
             if aid in ACCOUNT_POOL.busy_accounts:
                 raise HTTPException(409, "账号正在执行任务或检测，请稍后再修改代理")
             proxy = req.proxy.configuration(existing.get("proxy")) if req.proxy else {}
@@ -2654,6 +2887,8 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
                                checked_at=0, proxy_status={}, ok=None,
                                note="代理已修改，请重新测试")
+                if proxy:
+                    changes["proxy_bound_at"] = int(time.time())
                 receipt = _PROXY_TEST_RECEIPTS.get(aid)
                 if (proxy and receipt and 0 <= time.monotonic() - receipt["at"] <= _PROXY_TEST_RECEIPT_TTL
                         and receipt["identity"] == _proxy_test_identity(proxy, existing.get("cookies"))):
@@ -2665,9 +2900,179 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
         return store.public_account(acc)
 
 
+def _fetch_exit_ip(proxy: dict | None = None, urls: list[str] | None = None) -> tuple[str | None, str]:
+    """经指定代理按 MUSE2API_EXIT_IP_URLS 顺序探测出口 IP，返回 (规范化 IP 或 None, 错误摘要)。
+
+    固定走账号代理（request_proxy_context + trust_env=False），不带任何 Cookie 或自定义请求头；
+    错误摘要只含 HTTP 状态码或异常类型名，绝不回显代理地址与凭据（异常文本可能含代理 URL）。
+    """
+    import ipaddress
+    import requests
+    targets = ([u for u in (urls or []) if u]
+               or list(getattr(CFG, "exit_ip_url_list", None) or ["https://api.ipify.org?format=json"]))
+    last_error = "exit_probe_failed"
+    for url in targets:
+        try:
+            with request_proxy_context(proxy or {}) as proxy_options, requests.Session() as session:
+                session.trust_env = False
+                response = session.get(url, timeout=(5, 10), allow_redirects=False, **proxy_options)
+            if response.status_code != 200:
+                last_error = f"HTTP {response.status_code}"
+                continue
+            ip = ""
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                ip = str(payload.get("ip") or payload.get("origin") or "").split(",")[0].strip()
+            if not ip:
+                text = str(getattr(response, "text", "") or "").strip()
+                ip = text.split()[0] if text else ""
+            try:
+                return str(ipaddress.ip_address(ip)), ""
+            except ValueError:
+                last_error = "invalid_exit_ip_payload"
+        except Exception as exc:  # noqa: BLE001 - 只留类型名，避免凭据进日志/响应
+            last_error = type(exc).__name__
+    return None, last_error
+
+
+def _exit_ip_check_sync(aid: str) -> dict:
+    """出口 IP 核对（/proxy/check 与保活自动巡检共用）：经账号代理实测出口 IP 并与台账比对。
+
+    - 一致：清 ip_drift（若 state=="ip_drift" 恢复 healthy）；
+    - 不一致：ip_drift=True、state="ip_drift"、state_reason 记期望/实测，并追加 ip_history；
+    - 台账为空：绑定本次实测 observed（首次确认）；
+    - 网络失败：ok=False + error，不改账号状态；
+    使用 _account_operation 账号租约，不改 cookies / 会话。
+    """
+    with _account_operation(aid) as acc:
+        proxy = _account_proxy(acc)
+        if not proxy:
+            raise HTTPException(400, "proxy_required: 该账号未配置代理，无法检查出口 IP")
+        now = int(time.time())
+        label = acc.get("label", aid)
+        expected = normalize_exit_ip(acc.get("exit_ip"))
+        observed, error = _fetch_exit_ip(proxy)
+        if not observed:
+            return {"ok": False, "id": aid, "label": label,
+                    "expected_exit_ip": expected or None, "observed_exit_ip": None,
+                    "matched": False, "checked_at": now,
+                    "state": acc.get("state"), "ip_drift": bool(acc.get("ip_drift")),
+                    "error": f"出口 IP 检测失败（{error}），账号状态未变更"}
+        matched = (not expected) or (observed == expected)
+        history = list(acc.get("ip_history") or [])
+        history.append({"at": now, "expected": expected or None, "observed": observed,
+                        "matched": bool(matched)})
+        updates: dict = {"ip_history": history[-20:], "exit_ip_checked_at": now}
+        old_state = acc.get("state") or "imported"
+        state = old_state
+        ip_drift = bool(acc.get("ip_drift"))
+        reason = acc.get("state_reason") or ""
+        if not matched:
+            ip_drift = True
+            if state not in ("ip_drift", "disabled"):
+                state = "ip_drift"
+                updates["state_at"] = now
+            reason = f"出口 IP 漂移：期望 {expected}，实测 {observed}"
+        else:
+            if not expected:
+                updates["exit_ip"] = observed
+            if ip_drift or state == "ip_drift":
+                ip_drift = False
+                if state == "ip_drift":
+                    state = "healthy"
+                    updates["state_at"] = now
+                reason = ""
+        updates["ip_drift"] = ip_drift
+        if state != old_state:
+            updates["state"] = state
+        if reason != (acc.get("state_reason") or ""):
+            updates["state_reason"] = reason
+        updated = store.update_account(aid, **updates) or acc
+        return {"ok": bool(matched), "id": aid, "label": label,
+                "expected_exit_ip": expected or None, "observed_exit_ip": observed,
+                "matched": bool(matched), "checked_at": now, "bound_exit_ip": not expected,
+                "state": updated.get("state"), "ip_drift": bool(updated.get("ip_drift"))}
+
+
+def _leak_check_sync(aid: str) -> dict:
+    """出口泄漏自检：隔离上下文页面实测出口 IP（应等于台账 exit_ip）+ 页内 WebRTC host 候选探测。
+
+    无代理 → 结构化 ok=False（error 以 proxy_required 开头）；异常统一收敛为 ok=False，不抛 500。
+    """
+    now = int(time.time())
+    result = {"ok": False, "id": aid, "label": aid, "exit_ip_expected": None,
+              "exit_ip_observed": None, "webrtc_candidates": [],
+              "webrtc_host_candidates": 0, "checked_at": now, "error": None}
+    try:
+        with GEN_LOCK:
+            with _account_operation(aid) as acc:
+                label = acc.get("label", aid)
+                result["label"] = label
+                expected = normalize_exit_ip(acc.get("exit_ip"))
+                result["exit_ip_expected"] = expected or None
+                proxy = _account_proxy(acc)
+                if not proxy:
+                    result["error"] = "proxy_required: 泄漏自检必须经账号代理进行，该账号未配置代理"
+                    return result
+                try:
+                    engine.start()
+                    observed_raw = engine.leak_check(
+                        proxy=proxy, fingerprint=acc.get("fingerprint"),
+                        exit_ip_urls=list(getattr(CFG, "exit_ip_url_list", None) or []) or None)
+                except MuseProxyError as exc:
+                    result["error"] = str(exc)
+                    store.touch_keepalive(aid, None, f"泄漏自检代理异常: {str(exc)[:200]}")
+                    store.mark_state(aid, "proxy_error", str(exc))
+                    return result
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                    return result
+                observed = normalize_exit_ip(observed_raw.get("exit_ip_observed"))
+                candidates = [str(c) for c in (observed_raw.get("webrtc_candidates") or [])]
+                host_raw = observed_raw.get("webrtc_host_candidates")
+                host_count = len(host_raw) if isinstance(host_raw, (list, tuple)) else int(host_raw or 0)
+                result.update(exit_ip_observed=observed or None,
+                              webrtc_candidates=candidates,
+                              webrtc_host_candidates=host_count)
+                if observed_raw.get("errors"):
+                    result["errors"] = list(observed_raw["errors"])[:10]
+                if observed and not expected:
+                    expected = observed
+                    result["exit_ip_expected"] = observed
+                    result["bound_exit_ip"] = True
+                ip_ok = bool(observed) and observed == expected
+                notes = []
+                if not ip_ok:
+                    notes.append(f"出口 IP 不一致（期望 {expected or '未绑定'}，实测 {observed or '未知'}）")
+                if host_count:
+                    notes.append(f"WebRTC 暴露 {host_count} 个 host 候选（存在本地 IP 泄漏风险）")
+                if not observed:
+                    notes.append("页面内未解析到出口 IP")
+                if notes:
+                    reason = "leak-check 未通过: " + "；".join(notes)
+                    store.update_account(aid, exit_ip_checked_at=now, state_reason=reason[:300])
+                    result["error"] = reason
+                else:
+                    updates = {"exit_ip_checked_at": now}
+                    if not acc.get("exit_ip"):
+                        updates["exit_ip"] = observed
+                    if str(acc.get("state_reason") or "").startswith("leak-check"):
+                        updates["state_reason"] = ""
+                    store.update_account(aid, **updates)
+                    result["ok"] = True
+                return result
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 泄漏自检绝不 500
+        result["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        return result
+
+
 @app.post("/admin/accounts/{aid}/proxy/test")
 def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(auth)):
-    import ipaddress
     import requests
     with _account_operation(aid) as acc:
         proxy = req.proxy.configuration(acc.get("proxy")) if req is not None else _account_proxy(acc)
@@ -2677,18 +3082,15 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
         result = {"ok": False, "proxy_configured": True, "proxy_reachable": False,
                   "exit_ip": None, "session_ok": None, "workspace_status": None}
         try:
-            # Fixed HTTPS endpoint receives no Muse cookies or proxy credentials.
-            with request_proxy_context(proxy) as proxy_options, requests.Session() as session:
-                session.trust_env = False
-                response = session.get("https://api.ipify.org?format=json",
-                                       timeout=(5, 10), allow_redirects=False,
-                                       **proxy_options)
-            if response.status_code != 200:
+            # Fixed exit-IP endpoint receives no Muse cookies or proxy credentials.
+            exit_ip, exit_error = _fetch_exit_ip(proxy)
+            if not exit_ip:
                 raise MuseProxyError("代理出口检测未成功，请检查代理连接或认证")
-            result["exit_ip"] = str(ipaddress.ip_address(response.json()["ip"]))
+            result["exit_ip"] = exit_ip
             result["proxy_reachable"] = True
             checked = engine.renew_session_http(acc.get("cookies") or {}, acc.get("cookies_exp"),
-                                                wake_vm=False, proxy=proxy)
+                                                wake_vm=False, proxy=proxy,
+                                                require_proxy=_require_proxy_mode())
             result.update(ok=True, session_ok=True, workspace_status=checked.get("status"),
                           message="代理出口与 Muse 会话检查通过；生成能力请使用账号测试和实际任务验证")
         except MuseAuthError:
@@ -2701,6 +3103,8 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
         except MuseGenerationError as exc:
             result.update(session_ok=False, message=str(exc))
         except (requests.RequestException, ValueError, KeyError, TypeError):
+            result["message"] = "代理出口检测失败，请检查代理地址、认证和网络"
+        except Exception:  # noqa: BLE001 - 诊断路由统一返回结构化结果
             result["message"] = "代理出口检测失败，请检查代理地址、认证和网络"
         recorded = {**result, "checked_at": int(time.time())}
         tested_saved = False
@@ -2715,6 +3119,52 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
                     store.update_account(aid, proxy_status=dict(recorded))
         result["tested_saved_proxy"] = tested_saved
         return result
+
+
+@app.post("/admin/accounts/{aid}/proxy/check")
+def check_account_proxy_exit(aid: str, _=Depends(auth)):
+    """经该账号代理实测出口 IP 并与台账 exit_ip 核对（漂移则置 ip_drift 并暂停调度）。"""
+    return _exit_ip_check_sync(aid)
+
+
+@app.get("/admin/ip-audit")
+def ip_audit(_=Depends(auth)):
+    """出口 IP / 代理会话台账审计：重复 IP、重复会话分组与缺失 exit_ip 的账号。"""
+    accounts_out = []
+    by_ip: dict[str, list[str]] = collections.defaultdict(list)
+    by_session: dict[str, list[str]] = collections.defaultdict(list)
+    missing: list[str] = []
+    for a in list(store.accounts):
+        ip = normalize_exit_ip(a.get("exit_ip"))
+        sid = (a.get("proxy_session_id") or "").strip()
+        accounts_out.append({"id": a["id"], "label": a.get("label", a["id"]),
+                             "state": a.get("state"), "exit_ip": ip or None,
+                             "exit_ip_checked_at": a.get("exit_ip_checked_at"),
+                             "proxy_session_id": sid or None,
+                             "ip_drift": bool(a.get("ip_drift"))})
+        if ip:
+            by_ip[ip].append(a["id"])
+        else:
+            missing.append(a["id"])
+        if sid:
+            by_session[sid].append(a["id"])
+    return {"checked_at": int(time.time()),
+            "accounts": accounts_out,
+            "duplicate_ips": {k: v for k, v in by_ip.items() if len(v) > 1},
+            "duplicate_sessions": {k: v for k, v in by_session.items() if len(v) > 1},
+            "missing_exit_ip": missing}
+
+
+@app.post("/admin/accounts/{aid}/leak-check")
+def leak_check_account(aid: str, _=Depends(auth)):
+    """出口泄漏自检：隔离上下文页面实测出口 IP + WebRTC host 候选探测；无代理返回 400。"""
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "账号不存在")
+    if not acc.get("proxy"):
+        raise HTTPException(
+            400, "proxy_required: 泄漏自检必须经账号代理进行，该账号未配置代理，未发起任何请求")
+    return _leak_check_sync(aid)
 
 
 @app.delete("/admin/accounts/{aid}")
@@ -2735,6 +3185,11 @@ async def test_account(aid: str, _=Depends(auth)):
         raise HTTPException(404, "账号不存在")
     if not acc.get("cookies"):
         raise HTTPException(400, "该账号没有 cookie")
+    if _require_proxy_mode() and not acc.get("proxy"):
+        store.mark_state(aid, "proxy_error", "no_proxy: 强制代理模式下该账号未配置代理")
+        return JSONResponse({"ok": False, "error": "proxy_required",
+                             "message": "proxy_required: 强制代理模式下该账号未配置代理，未发起任何 muse.ai 请求"},
+                            status_code=200)
 
     def _probe():
         with GEN_LOCK, _account_operation(aid) as acc:
@@ -2755,13 +3210,20 @@ async def test_account(aid: str, _=Depends(auth)):
                         quota = None
                 except Exception as exc:  # noqa: BLE001
                     quota_error = f"{type(exc).__name__}；额度缓存未更新"
-                store.mark(aid, True, "会话有效" + ("；额度读取失败" if quota_error else ""))
+                store.touch_keepalive(aid, True, "会话有效" + ("；额度读取失败" if quota_error else ""))
                 return {"ok": True, "message": "会话有效，可正常生成",
                         "synced": synced, "quota": quota,
                         "quota_error": quota_error}
             except MuseAuthError as exc:
-                store.mark(aid, False, str(exc)[:200])
+                store.touch_keepalive(aid, False, str(exc)[:200])
                 return {"ok": False, "message": str(exc)[:200]}
+            except MuseProxyError as exc:
+                store.touch_keepalive(aid, None, f"代理异常（保留账号状态）: {str(exc)[:200]}")
+                store.mark_state(aid, "proxy_error", str(exc))
+                out = {"ok": False, "message": str(exc)[:200]}
+                if "proxy_required" in str(exc):
+                    out["error"] = "proxy_required"
+                return out
             except Exception as exc:  # noqa: BLE001
                 store.touch_keepalive(aid, None, f"测试未确认（保留账号状态）: {str(exc)[:200]}")
                 return {"ok": False, "message": str(exc)[:200]}
@@ -2774,6 +3236,10 @@ async def test_account(aid: str, _=Depends(auth)):
 
 @app.post("/admin/accounts/{aid}/relogin")
 async def relogin_account(aid: str, _=Depends(auth)):
+    """路由名沿用 relogin，但只是「复检」：刷新页面 + 读额度，验证现有 cookie 是否仍有效。
+
+    不执行重新登录 / 重新注册，也不会新造 cookie；会话过期请更新该账号 cookie 后重试。
+    """
     return await test_account(aid, _)
 
 
@@ -2829,6 +3295,9 @@ async def query_quota(aid: str, _=Depends(auth)):
         raise HTTPException(404, "账号不存在")
     if not acc.get("cookies"):
         raise HTTPException(400, "该账号没有 cookie")
+    if _require_proxy_mode() and not acc.get("proxy"):
+        store.mark_state(aid, "proxy_error", "no_proxy: 强制代理模式下该账号未配置代理")
+        raise HTTPException(400, "proxy_required: 强制代理模式下该账号未配置代理，未发起任何 muse.ai 请求")
 
     def _probe():
         with GEN_LOCK, _account_operation(aid) as acc:
@@ -2845,8 +3314,12 @@ async def query_quota(aid: str, _=Depends(auth)):
     except HTTPException:
         raise
     except MuseAuthError as exc:
-        store.mark(aid, False, str(exc)[:200])
+        store.touch_keepalive(aid, False, str(exc)[:200])
         raise HTTPException(401, str(exc)) from exc
+    except MuseProxyError as exc:
+        store.touch_keepalive(aid, None, f"代理异常（保留账号状态）: {str(exc)[:200]}")
+        store.mark_state(aid, "proxy_error", str(exc))
+        raise HTTPException(502, str(exc)) from exc
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
@@ -3079,22 +3552,30 @@ def admin_page():
 
 # ------------------------- 账号自动保活与静默续期 -------------------------
 KEEPALIVE_LOCK = asyncio.Lock()
+# 导入 / 重新保存账号后立即唤醒保活循环，不必等满一个 keepalive_interval。
+KEEPALIVE_WAKE = asyncio.Event()
 KEEPALIVE_STATE = {
     "running": False,
     "last_run": None,
     "last_result": None,
     "next_run": None,
+    "ip_check_last_run": None,
 }
 
 
 def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
-    """Verify the upstream session through this account's saved route."""
+    """Verify the upstream session through this account's saved route.
+
+    契约 v2：强制代理模式下无代理账号会被 engine.renew_session_http 直接拒绝（proxy_required），
+    不发任何 muse.ai 请求，并把账号状态记为 proxy_error。
+    """
     try:
         with _account_operation(aid) as acc:
             if not acc.get("cookies"):
                 return {"ok": False, "id": aid, "label": acc.get("label", aid), "error": "账号无有效 cookie"}
             res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=True,
-                                            **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
+                                            proxy=_account_proxy(acc),
+                                            require_proxy=_require_proxy_mode())
             store.update_account(
                 aid,
                 cookies=res["cookies"],
@@ -3143,19 +3624,32 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
         _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
         store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc), "cookies_rotated": exc.rotated}
+    except MuseProxyError as exc:
+        store.touch_keepalive(aid, None, f"保活代理异常（保留账号状态）: {str(exc)[:200]}")
+        store.mark_state(aid, "proxy_error", str(exc))
+        out = {"ok": False, "id": aid, "error": str(exc)}
+        if "proxy_required" in str(exc):
+            out["error_code"] = "proxy_required"
+        return out
     except Exception as exc:
         store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc)}
 
 
 async def run_keepalive_all(force: bool = False) -> dict:
-    """执行账号保活：force=True 时强制刷新所有启用账号，否则刷新临期/未检账号并保持 VM 热备。"""
+    """执行账号保活：force=True 时强制刷新所有启用账号，否则刷新临期/未检账号并保持 VM 热备。
+
+    - 正在被任务/检测占用的账号（ACCOUNT_POOL.busy_accounts）直接跳过，不记失败；
+    - 非 force 模式下连续失败账号按 keepalive_interval × 2^(fail-1)（封顶 1h）退避；
+    - 结束后把 KEEPALIVE_STATE["next_run"] 设为 now + keepalive_interval。
+    """
     async with KEEPALIVE_LOCK:
         now = int(time.time())
         KEEPALIVE_STATE["running"] = True
         KEEPALIVE_STATE["last_run"] = now
         results = []
         skipped = []
+        interval = max(30, int(getattr(CFG, "keepalive_interval", 900) or 900))
 
         try:
             include_disabled = getattr(CFG, "keepalive_disabled_accounts", False)
@@ -3165,6 +3659,11 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 label = a.get("label", aid)
                 exp_at = a.get("expires_at")
                 last_ka = a.get("last_keepalive") or 0
+
+                if aid in ACCOUNT_POOL.busy_accounts:
+                    skipped.append({"id": aid, "label": label,
+                                    "reason": "busy: 账号正在执行任务或检测，本轮跳过且不记失败"})
+                    continue
 
                 needs_run = (
                     force
@@ -3177,6 +3676,16 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 if not needs_run:
                     skipped.append({"id": aid, "label": label, "reason": "会话充足且近期已保活"})
                     continue
+
+                fails = int(a.get("consecutive_failures") or 0)
+                if not force and fails > 0:
+                    # 从未成功保活过的账号用 checked_at 作为上次尝试时间，否则用 last_keepalive。
+                    last_attempt = last_ka or int(a.get("checked_at") or 0)
+                    backoff = min(interval * (2 ** min(fails - 1, 2)), 3600)
+                    if last_attempt and (now - last_attempt) < backoff:
+                        skipped.append({"id": aid, "label": label,
+                                        "reason": f"backoff: 连续失败 {fails} 次，{backoff}s 退避期内跳过"})
+                        continue
 
                 log.info("【自动保活】正在为账号 %s (%s) 执行静默续期与 VM 唤醒...", label, aid)
                 res = await asyncio.to_thread(_probe_account_sync, aid, False)
@@ -3192,10 +3701,59 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 "skipped": skipped,
             }
             KEEPALIVE_STATE["last_result"] = summary
-            KEEPALIVE_STATE["next_run"] = now + 900
+            KEEPALIVE_STATE["next_run"] = now + interval
             return summary
         finally:
             KEEPALIVE_STATE["running"] = False
+
+
+def _auto_ip_check_due(now_ts: float | None = None) -> bool:
+    """是否到了自动出口 IP 巡检时间（MUSE2API_IP_CHECK_INTERVAL 秒，0 表示关闭）。"""
+    interval = int(getattr(CFG, "ip_check_interval", 0) or 0)
+    if interval <= 0:
+        return False
+    now_ts = time.time() if now_ts is None else now_ts
+    last = KEEPALIVE_STATE.get("ip_check_last_run")
+    if last is None:
+        KEEPALIVE_STATE["ip_check_last_run"] = now_ts
+        return False
+    return (now_ts - float(last)) >= interval
+
+
+def _auto_ip_check_sync() -> dict:
+    """自动出口 IP 巡检：逐账号复用 _exit_ip_check_sync（跳过禁用/无代理/忙账号）。"""
+    summary = {"checked": 0, "drifted": [], "errors": 0, "skipped_busy": [], "results": []}
+    for a in list(store.accounts):
+        aid = a["id"]
+        if not a.get("enabled", True) or not a.get("proxy"):
+            continue
+        if aid in ACCOUNT_POOL.busy_accounts:
+            summary["skipped_busy"].append(aid)
+            continue
+        try:
+            res = _exit_ip_check_sync(aid)
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                summary["skipped_busy"].append(aid)
+            else:
+                summary["errors"] += 1
+            continue
+        except Exception as exc:  # noqa: BLE001
+            summary["errors"] += 1
+            summary["results"].append({"id": aid, "ok": False, "error": type(exc).__name__})
+            continue
+        summary["checked"] += 1
+        summary["results"].append(res)
+        if not res.get("observed_exit_ip"):
+            summary["errors"] += 1
+        elif not res.get("matched"):
+            summary["drifted"].append(aid)
+            log.warning("【出口 IP 巡检】账号 %s 出口 IP 漂移：期望 %s，实测 %s（已置 ip_drift 并暂停调度）",
+                        aid, res.get("expected_exit_ip"), res.get("observed_exit_ip"))
+    summary["checked_at"] = int(time.time())
+    KEEPALIVE_STATE["ip_check_last_run"] = time.time()
+    KEEPALIVE_STATE["ip_check_last_result"] = {k: v for k, v in summary.items() if k != "results"}
+    return summary
 
 
 def _warmup_browser_sync():
@@ -3260,8 +3818,15 @@ def _cleanup_storage_sync() -> dict:
 
 
 async def _keepalive_loop():
-    """后台常驻守护任务：每 15 分钟轮询一次账号健康状态（48h VM 保活 + 30d One-Tap 免密续签）。"""
-    log.info("【自动保活守护进程】已启动，检测周期: 15 分钟（已启用 One-Tap 30d/90d 自动免密续签）")
+    """后台常驻守护任务：按 keepalive_interval 轮询账号健康状态（VM 保活 + One-Tap 免密续签）。
+
+    - 用 KEEPALIVE_WAKE（asyncio.Event）替代纯 sleep：导入 / 保存账号后立即唤醒提前跑一轮；
+    - 按 MUSE2API_IP_CHECK_INTERVAL 顺带执行出口 IP 自动巡检（0 表示关闭）。
+    """
+    interval = max(30, int(getattr(CFG, "keepalive_interval", 900) or 900))
+    ip_interval = int(getattr(CFG, "ip_check_interval", 0) or 0)
+    log.info("【自动保活守护进程】已启动，检测周期: %s 秒，出口 IP 巡检周期: %s 秒（已启用 One-Tap 30d/90d 自动免密续签）",
+             interval, ip_interval)
     await asyncio.sleep(1)
     try:
         await asyncio.to_thread(_cleanup_storage_sync)
@@ -3275,6 +3840,7 @@ async def _keepalive_loop():
         await asyncio.to_thread(_warmup_browser_sync)
     except Exception as e:  # noqa: BLE001
         log.warning("【浏览器预热】异常: %s", e)
+    KEEPALIVE_STATE["ip_check_last_run"] = time.time()
     tick = 0
     while True:
         tick += 1
@@ -3291,7 +3857,16 @@ async def _keepalive_loop():
             await run_keepalive_all(force=False)
         except Exception as e:  # noqa: BLE001
             log.error("【自动保活守护进程】轮询异常: %s", e)
-        await asyncio.sleep(900)
+        try:
+            if _auto_ip_check_due():
+                await asyncio.to_thread(_auto_ip_check_sync)
+        except Exception as e:  # noqa: BLE001
+            log.error("【自动保活守护进程】出口 IP 巡检异常: %s", e)
+        try:
+            await asyncio.wait_for(KEEPALIVE_WAKE.wait(), timeout=interval)
+            KEEPALIVE_WAKE.clear()
+        except asyncio.TimeoutError:
+            pass
 
 
 @app.post("/admin/accounts/keepalive")
@@ -3595,6 +4170,13 @@ async def _startup():
         CFG.api_key = new_key
         _persist_env("MUSE2API_KEY", new_key)
         log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
+    log.info("【启动配置】require_proxy=%s ip_guard=%s concurrency=%s keepalive_interval=%s ip_check_interval=%s public_mode=%s",
+             bool(getattr(CFG, "require_proxy", False)), _ip_guard_mode(),
+             getattr(CFG, "max_concurrency", None),
+             getattr(CFG, "keepalive_interval", 900), getattr(CFG, "ip_check_interval", 21600),
+             bool(getattr(CFG, "public_mode", False)))
+    if getattr(CFG, "public_mode", False) and not os.environ.get("MUSE2API_HOST", "").strip():
+        log.warning("【启动告警】MUSE2API_PUBLIC_MODE=1 但未显式设置 MUSE2API_HOST=127.0.0.1（默认 0.0.0.0 会监听全部网卡）")
     asyncio.create_task(_keepalive_loop())
 
 

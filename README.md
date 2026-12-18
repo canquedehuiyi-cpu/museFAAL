@@ -365,6 +365,75 @@ Authorization: Bearer <MUSE2API_KEY>
 
 **English:** Each account can use its own HTTP proxy with optional Basic authentication or a SOCKS5 proxy with optional username/password authentication. Select **Use a proxy**, paste a full URL such as `socks5://your-user:your-password@proxy.example.com:1080`, and click **Test connection** immediately. Saving and reopening are not required. Tests of a different unsaved route leave the saved route, account health and saved test status unchanged. Testing the exact saved configuration updates its connectivity record; click **Save** separately to apply the route. Manual credential fields remain optional. Credentials in the URL take precedence; percent-encode special characters. Both `socks5://` and `socks5h://` proxy origins are accepted, and target hostnames are resolved by the proxy. HTTPS sites are supported; HTTPS proxy endpoints, VLESS/VMess and subscription URLs are not supported directly. The proxy address must be reachable from the deployment server. A proxy failure never falls back to direct access. Unconfigured accounts retain their existing network behavior. Active accounts cannot change proxies (HTTP 409); the next request recreates the context after a saved change. Keep the password blank only to preserve it with an unchanged server and username. Neither API responses nor logs expose it. Saving the exact configuration may adopt a server-observed result from the last five minutes in the same process, bound to the account, route, credentials and cookies. Changed/expired inputs never inherit success, and failed results remain failed. The test API accepts an optional `{"proxy":{"server":"socks5://your-user:your-password@proxy.example.com:1080"}}` body for a draft test; an empty body retains saved-proxy testing. The proxy test reports connectivity, egress IP and Muse session status separately; it does not prove generation capability or replace the account's browser test.
 
+### 账号隔离、契约 v2 与出口 IP 治理（Contract v2 / Isolation）
+
+服务端契约升级到 **v2**，可通过 `GET /admin/meta`（需鉴权）自检：
+
+```json
+{
+  "name": "muse2api",
+  "version": "1.6.17",
+  "contract_version": 2,
+  "capabilities": {
+    "account_extras": true,
+    "idempotent_profile": true,
+    "invite_sync": false,
+    "leak_check": true,
+    "require_proxy": false,
+    "fingerprint_emulation": true
+  }
+}
+```
+
+`invite_sync=false` 表示服务端**不提供**邀请码统计/同步端点；`require_proxy` 实时反映当前进程的强制代理开关。`GET /admin/accounts` 会列出全部 v2 字段（不会返回 cookie 值与代理密码）。
+
+**契约 v2 扩展字段**（`POST /admin/accounts` 的可选字段，持久化在 `data/accounts.json` 并在 `GET /admin/accounts` 回显）：
+
+- `contract_version`（导入方契约版本；旧导入为 `1`）、`profile_id`（导入端稳定的账号标识，用于幂等重放）、`registered_at`、`own_invite_code`、`invite_max_count`、`exit_ip`（出口 IP 台账；非法 IP 返回 `422`）、`proxy_country`、`proxy_session_id`（代理/粘性会话 ID）、`fingerprint`（`{ua, os, platform, lang, locale, tz|timezone, viewport:{width,height}}`）及其派生 `fingerprint_hash`（对 `ua|os|lang|tz|locale` 规范化后取 `sha256` 前 16 位十六进制）。
+- 响应新增 `contract_version: 2` 与 `deduped`。`deduped=false` 时 `added` 每项含 `id` / `label` / `cookie_count` / `expires_at`，行为与旧版一致。
+- **`profile_id` 幂等**：同一非空 `profile_id` 再次导入不会新建账号，而是更新已有账号的 cookies / cookies_exp / expires_at（按新 cookie 重算）/ 代理（给出时）/ 台账字段 / 指纹，返回 `deduped: true`，`added` 仅一项且 `id` 为已有账号 ID、`count` 为 `len(added)`；`last_keepalive`、`quota`、`use_count`、`state` 等运行态保留。账号忙碌（生成/检测占用中）时返回 `409`。`profile_id` 为空时保持旧行为（每次新建）。
+
+**账号状态机与调度**：账号新增 `state`（`imported` / `healthy` / `degraded` / `expired` / `disabled` / `ip_drift` / `proxy_error`）、`state_reason`、`state_at`、`consecutive_failures`、`ip_history`（最近 20 条出口核对记录）、`ip_drift` 等字段；旧 `data/accounts.json` 启动时自动补齐默认值（`ok=true` → `healthy`，其余 → `imported`）并回写。`pick_account` 不调度 `disabled` / `expired` / `ip_drift` / `proxy_error`、`ip_drift=true` 以及强制代理模式下没有代理的账号。保活结果映射：成功 → `healthy` 并清零失败计数；`MuseAuthError` → `expired`；`MuseSessionUnavailable`/网络异常 → `degraded`（不覆盖更严重状态）；代理错误 → `proxy_error`。
+
+**隔离相关环境变量**（默认值保持旧行为）：
+
+| 变量名 | 默认值 | 作用与说明 |
+|---|---|---|
+| `MUSE2API_REQUIRE_PROXY` | `0` | 强制代理模式。`1` 时：导入无代理账号返回 `400`（detail 含 `proxy_required`）；`PATCH` 清空代理返回 `400`；无代理账号不参与调度；保活/测试/额度/续期/泄漏自检在发起任何 muse.ai 请求前直接失败（记 `proxy_error`）。 |
+| `MUSE2API_PUBLIC_MODE` | `0` | 公开模式；`1` 时强制 `REQUIRE_PROXY=1`。 |
+| `MUSE2API_IP_GUARD` | `enforce` | 导入时 `exit_ip` / `proxy_session_id` 冲突检查：`enforce` → `409`（detail 含 `ip_conflict`）；`warn` → 允许导入并返回 `warning`（同时写入 `ip_history` 的 `ip_conflict_warn` 记录）；`off` → 不检查。 |
+| `MUSE2API_KEEPALIVE_INTERVAL` | `900` | 自动保活周期（秒，最小 30）。新账号导入成功会立即唤醒保活循环；非强制保活对连续失败账号按 `interval × 2^(fail-1)`（封顶 3600 秒）退避，被占用（busy）的账号跳过且不记失败。 |
+| `MUSE2API_EXIT_IP_URLS` | `https://api.ipify.org?format=json,https://ifconfig.me/ip` | 出口 IP 实测探测地址（逗号分隔，按序回退），供 `proxy/check` 与 `leak-check` 使用。 |
+| `MUSE2API_IP_CHECK_INTERVAL` | `21600` | 自动出口 IP 巡检周期（秒）；`0` 关闭。到点对启用且有代理的账号逐个执行出口 IP 核对，漂移则置 `ip_drift` 并暂停调度。 |
+
+**外部部署硬性要求**：对外网提供服务时必须设置 `MUSE2API_HOST=127.0.0.1` + `MUSE2API_REQUIRE_PROXY=1`（或 `MUSE2API_PUBLIC_MODE=1`），只通过本机反向代理对外暴露入口，不允许服务进程直连 muse.ai。
+
+**新增管理端点**（均需鉴权）：
+
+```http
+POST /admin/accounts/{account_id}/proxy/check
+```
+
+经账号代理实测出口 IP 并与台账 `exit_ip` 比对（使用账号租约，忙碌返回 `409`；不改动 cookies / 会话）：一致 → 清除 `ip_drift`（`ip_drift` 状态恢复 `healthy`）；不一致 → `ip_drift=true`、`state="ip_drift"`、`state_reason` 记录期望/实测并追加 `ip_history`；台账为空 → 绑定本次实测值；网络失败 → `ok=false` + `error`，账号状态不变。响应：`{ok, id, label, expected_exit_ip, observed_exit_ip, matched, checked_at, state, ip_drift}`。
+
+```http
+GET /admin/ip-audit
+```
+
+返回 `{checked_at, accounts:[{id,label,state,exit_ip,exit_ip_checked_at,proxy_session_id,ip_drift}], duplicate_ips:{ip:[ids]}, duplicate_sessions:{sid:[ids]}, missing_exit_ip:[ids]}`，用于排查多个账号共用出口 IP 或代理会话。
+
+```http
+POST /admin/accounts/{account_id}/leak-check
+```
+
+出口泄漏自检：在账号的隔离代理上下文里实测出口 IP 并做页内 WebRTC host 候选探测（结束后必定关闭该隔离上下文；受 `GEN_LOCK` 与账号租约保护，忙碌 `409`）。无代理账号直接 `400`（detail 含 `proxy_required`，不发起任何请求）。响应 `{ok, id, exit_ip_expected, exit_ip_observed, webrtc_candidates, webrtc_host_candidates, checked_at}`；出口 IP 不一致、未解析到出口 IP 或出现 WebRTC host 候选时 `ok=false` 并把原因写入 `state_reason`；任何引擎异常都收敛为结构化 `ok=false`（不返回 500）。
+
+**指纹模拟**：`fingerprint` 非空的账号在创建隔离浏览器上下文后会经 CDP 下发 `Emulation.setUserAgentOverride` / `Emulation.setTimezoneOverride` / `Emulation.setLocaleOverride` / `Emulation.setDeviceMetricsOverride`（空字段跳过；视口夹到 320–4096 × 240–4096，默认 1440×900；单条命令失败仅告警并继续）。浏览器启动参数追加 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `--disable-quic`，降低 WebRTC/QUIC 绕过代理暴露真实 IP 的风险。
+
+**`POST /admin/accounts/{account_id}/relogin` 语义**：路由保留不变，但它只做**登录态复检**（经账号代理核对会话是否仍有效并同步状态），**不会重新登录**账号；失效账号需要重新走导入流程。
+
+**English:** Contract v2 adds per-account extras (`profile_id`, `contract_version`, `registered_at`, `own_invite_code`, `invite_max_count`, `exit_ip`, `proxy_country`, `proxy_session_id`, `fingerprint` + derived `fingerprint_hash`), idempotent re-import by `profile_id` (`deduped: true`, same account id, runtime state preserved, `409` while busy), `GET /admin/meta` capability discovery (no invite-sync endpoint), the account state machine (`imported/healthy/degraded/expired/disabled/ip_drift/proxy_error`), and isolation controls: `MUSE2API_REQUIRE_PROXY` / `MUSE2API_PUBLIC_MODE` (no-proxy import, PATCH clearing, scheduling and upstream calls are rejected with `proxy_required`), `MUSE2API_IP_GUARD` (`enforce` 409 `ip_conflict` / `warn` / `off`) on `exit_ip` and `proxy_session_id`, exit-IP ledger checks (`POST /admin/accounts/{id}/proxy/check`, `GET /admin/ip-audit`, automatic inspection via `MUSE2API_IP_CHECK_INTERVAL`), `POST /admin/accounts/{id}/leak-check` (isolated-context exit IP + WebRTC host-candidate probe, structured errors, always closed), fingerprint emulation over CDP plus `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` / `--disable-quic`, keepalive wake-up on import, exponential backoff and busy-skip. External deployments must bind `MUSE2API_HOST=127.0.0.1` with `MUSE2API_REQUIRE_PROXY=1` behind a local reverse proxy. `relogin` is a session re-check only — it does not log in again.
+
 ---
 
 所有受保护接口均需在 Header 中携带：
@@ -584,7 +653,7 @@ Nginx 反代需把 `client_max_body_size` 调到 200M 左右，否则大素材�
 | 变量名 | 默认值 | 作用与说明 |
 |---|---|---|
 | `MUSE2API_KEY` | 自动生成 | 管理控制台与 API 鉴权密钥（以 `m2a_` 开头） |
-| `MUSE2API_HOST` | `127.0.0.1` | 监听 IP（Docker 内建议 `0.0.0.0`） |
+| `MUSE2API_HOST` | `127.0.0.1` | 监听 IP（Docker 内建议 `0.0.0.0`；**外部部署必须 `127.0.0.1` + `MUSE2API_REQUIRE_PROXY=1`**，仅经本机反向代理对外） |
 | `MUSE2API_PORT` | `18610` | 服务运行端口 |
 | `MUSE2API_PUBLIC_BASE` | `空` | 对外完整 URL 前缀，留空时前端自动识别访问来源 |
 | `MUSE2API_CHROMIUM` | `chromium` | 浏览器可执行程序完整路径 |
@@ -602,6 +671,12 @@ Nginx 反代需把 `client_max_body_size` 调到 200M 左右，否则大素材�
 | `MUSE2API_REF_IMAGE_LOCAL_FILES` | `0` | 默认禁止读取服务器本地路径；仅可信单用户部署可显式设为 `1` 恢复 |
 | `MUSE2API_REF_IMAGE_PRIVATE_FETCH` | `0` | 默认仅允许公网 URL，并逐跳检查 DNS/重定向、固定已检查 IP、不使用环境代理；显式设为 `1` 才允许私网/本机 URL |
 | `MUSE2API_ESTIMATE_USAGE` | `0` | 对话接口（chat / responses / messages）的 `usage` 默认全 0（muse.ai 网页不给 token 数）；设为 `1` 时按字符粗估（CJK 每字 1，其余每 4 字符 1），并加响应头 `X-Muse2api-Usage: estimated`。只是估算，不是上游计量 |
+| `MUSE2API_REQUIRE_PROXY` | `0` | 契约 v2 强制代理模式（`1/true/yes/on` 开启）：无代理导入/PATCH 清空代理 → `400 proxy_required`；无代理账号不参与调度，保活/测试/续期/泄漏自检不发任何 muse.ai 请求。外部部署必须设为 `1` |
+| `MUSE2API_PUBLIC_MODE` | `0` | 公开模式；开启时强制 `MUSE2API_REQUIRE_PROXY=1` |
+| `MUSE2API_IP_GUARD` | `enforce` | 导入时 `exit_ip` / `proxy_session_id` 冲突策略：`enforce`（409 `ip_conflict`）/ `warn`（允许 + warning）/ `off`（不检查） |
+| `MUSE2API_KEEPALIVE_INTERVAL` | `900` | 自动保活周期（秒，最小 30）；连续失败按 `interval × 2^(fail-1)` 退避（封顶 3600 秒），导入成功即时唤醒 |
+| `MUSE2API_EXIT_IP_URLS` | `https://api.ipify.org?format=json,https://ifconfig.me/ip` | 出口 IP 探测地址（逗号分隔，按序回退） |
+| `MUSE2API_IP_CHECK_INTERVAL` | `21600` | 自动出口 IP 巡检周期（秒）；`0` 关闭 |
 
 两个开关默认均为 `0`：所有生图、图像编辑、图片任务及视频接口都禁止服务器本地路径和私网/本机 URL。Data URL、有效 Base64 和公网 URL 正常使用。只有确认调用方可信且确有需要时，才显式设为 `1` 恢复对应旧能力。
 策略拒绝、下载失败、MIME 或大小不合规都会在提交任务前返回 HTTP 400，不会创建一个随后才失败的后台任务。

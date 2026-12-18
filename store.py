@@ -1,6 +1,9 @@
 """账号池与任务存储（JSON 落盘，原子写）。"""
 from __future__ import annotations
 
+import copy
+import hashlib
+import ipaddress
 import json
 import os
 import tempfile
@@ -135,6 +138,89 @@ def account_expiry(cookies_exp: dict | None,
     return exp
 
 
+# ---------- 接入契约 v2：账号状态机、出口 IP 台账、指纹哈希 ----------
+
+# 账号状态：
+#   imported   刚导入，尚未验证
+#   healthy    会话正常，可调度
+#   degraded   检测未确认（网络/上游异常），可调度但优先度低
+#   expired    认证过期（401 等），不调度
+#   proxy_error 代理异常/强制代理模式下缺代理，不调度
+#   ip_drift   出口 IP 漂移，不调度
+#   disabled   管理员禁用，不调度（除非开启 keepalive_disabled_accounts 仅保活）
+VALID_STATES = ("imported", "healthy", "degraded", "expired", "proxy_error", "ip_drift", "disabled")
+UNUSABLE_STATES = ("disabled", "expired", "ip_drift", "proxy_error")
+IP_HISTORY_LIMIT = 20
+
+
+def normalize_exit_ip(value) -> str:
+    """规范出口 IP：合法 IP 返回标准文本；空值/非法值返回空串。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return ""
+
+
+def fingerprint_hash(fp: dict | None) -> str:
+    """sha256(规范化 ua|os|lang|tz|locale) 前 16 位十六进制；无指纹返回空串。"""
+    if not isinstance(fp, dict):
+        return ""
+    tz = fp.get("tz") or fp.get("timezone") or ""
+    parts = [str(fp.get("ua") or "").strip(),
+             str(fp.get("os") or "").strip(),
+             str(fp.get("lang") or "").strip(),
+             str(tz).strip(),
+             str(fp.get("locale") or "").strip()]
+    if not any(parts):
+        return ""
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _backfill_account(acc: dict, now: int | None = None) -> bool:
+    """为旧版 accounts.json 补契约 v2 字段默认值；返回是否发生变更。"""
+    ts = int(now if now is not None else time.time())
+    changed = False
+    defaults = {
+        "contract_version": 1,
+        "profile_id": "",
+        "registered_at": None,
+        "own_invite_code": "",
+        "invite_max_count": None,
+        "exit_ip": "",
+        "exit_ip_checked_at": None,
+        "proxy_country": "",
+        "proxy_session_id": "",
+        "proxy_bound_at": None,
+        "ip_history": [],
+        "ip_drift": False,
+        "state": "healthy" if acc.get("ok") is True else "imported",
+        "state_reason": "",
+        "state_at": acc.get("created_at") or ts,
+        "consecutive_failures": 0,
+        "fingerprint": None,
+        "fingerprint_hash": "",
+        "last_renew_type": "",
+        "last_renew_at": None,
+    }
+    for k, v in defaults.items():
+        if k not in acc:
+            acc[k] = copy.deepcopy(v)
+            changed = True
+    if acc.get("fingerprint_hash") in (None, "") and acc.get("fingerprint"):
+        acc["fingerprint_hash"] = fingerprint_hash(acc.get("fingerprint"))
+        changed = True
+    if acc.get("state") not in VALID_STATES:
+        acc["state"] = "healthy" if acc.get("ok") is True else "imported"
+        changed = True
+    if not isinstance(acc.get("ip_history"), list):
+        acc["ip_history"] = []
+        changed = True
+    return changed
+
+
 def _read(path: str, default):
     if not os.path.isfile(path):
         return default
@@ -163,6 +249,8 @@ class Store:
         self.cfg = cfg
         self._last_task_disk_write = 0.0
         self.accounts: list[dict] = _read(cfg.accounts_file, [])
+        migrated = False
+        now = int(time.time())
         for a in self.accounts:
             ck, ce = clean_auth_cookies(a.get("cookies"), a.get("cookies_exp"))
             a["cookies"] = ck
@@ -170,25 +258,139 @@ class Store:
             if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
                 a["expires_at"] = account_expiry(
                     ce, a.get("expiry_anchor") or a.get("created_at"))
+            if _backfill_account(a, now):
+                migrated = True
+        if migrated:
+            _write(cfg.accounts_file, self.accounts)
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
         self.seed_video_history_from_tasks()
 
     # ---------- 账号 ----------
     def add_account(self, cookies: dict, label: str = "",
-                    cookies_exp: dict | None = None) -> dict:
+                    cookies_exp: dict | None = None,
+                    proxy: dict | None = None,
+                    contract_version: int | None = 1,
+                    profile_id: str = "",
+                    registered_at: int | None = None,
+                    own_invite_code: str = "",
+                    invite_max_count: int | None = None,
+                    exit_ip: str = "",
+                    exit_ip_checked_at: int | None = None,
+                    proxy_country: str = "",
+                    proxy_session_id: str = "",
+                    proxy_bound_at: int | None = None,
+                    ip_history: list | None = None,
+                    ip_drift: bool = False,
+                    state: str | None = None,
+                    state_reason: str = "",
+                    consecutive_failures: int = 0,
+                    fingerprint: dict | None = None,
+                    last_renew_type: str = "",
+                    last_renew_at: int | None = None) -> dict:
+        """新增账号（旧调用 add_account(cookies, label) 行为不变）；支持契约 v2 字段与出口 IP 台账。"""
         with _LOCK:
             aid = uuid.uuid4().hex[:12]
             ck, exp = clean_auth_cookies(cookies, cookies_exp)
             now = int(time.time())
+            fp = copy.deepcopy(fingerprint) if isinstance(fingerprint, dict) else None
             acc = {"id": aid, "label": label or aid, "cookies": ck,
                    "cookies_exp": exp, "expires_at": account_expiry(exp, now),
                    "expiry_anchor": None,
                    "enabled": True, "created_at": now,
                    "last_used": None, "last_keepalive": None, "use_count": 0,
-                   "ok": None, "note": "", "synced_at": None}
+                   "ok": None, "note": "", "synced_at": None,
+                   "proxy": copy.deepcopy(proxy) if proxy else None,
+                   # ---- 接入契约 v2 ----
+                   "contract_version": int(contract_version) if contract_version is not None else 1,
+                   "profile_id": (profile_id or "").strip(),
+                   "registered_at": registered_at,
+                   "own_invite_code": (own_invite_code or "").strip(),
+                   "invite_max_count": invite_max_count,
+                   # ---- 出口 IP 台账 ----
+                   "exit_ip": normalize_exit_ip(exit_ip),
+                   "exit_ip_checked_at": exit_ip_checked_at,
+                   "proxy_country": (proxy_country or "").strip(),
+                   "proxy_session_id": (proxy_session_id or "").strip(),
+                   "proxy_bound_at": (proxy_bound_at if proxy_bound_at is not None
+                                      else (now if (proxy or proxy_session_id) else None)),
+                   "ip_history": list(ip_history or [])[-IP_HISTORY_LIMIT:],
+                   "ip_drift": bool(ip_drift),
+                   "state": state if state in VALID_STATES else "imported",
+                   "state_reason": (state_reason or "")[:300],
+                   "state_at": now,
+                   "consecutive_failures": int(consecutive_failures or 0),
+                   "fingerprint": fp,
+                   "fingerprint_hash": fingerprint_hash(fp),
+                   "last_renew_type": (last_renew_type or ""),
+                   "last_renew_at": last_renew_at}
             self.accounts.append(acc)
             _write(self.cfg.accounts_file, self.accounts)
             return acc
+
+    def find_by_profile_id(self, profile_id: str) -> dict | None:
+        """按接入契约 v2 的 profile_id 查已存在账号（幂等导入用）。"""
+        pid = (profile_id or "").strip()
+        if not pid:
+            return None
+        with _LOCK:
+            for a in self.accounts:
+                if (a.get("profile_id") or "").strip() == pid:
+                    return a
+        return None
+
+    def find_conflicts(self, exit_ip: str = "", proxy_session_id: str = "",
+                       exclude_id: str | None = None) -> dict:
+        """冲突查询：返回与给定 exit_ip / proxy_session_id 相同的其他账号 ID 列表。"""
+        ip = normalize_exit_ip(exit_ip)
+        sid = (proxy_session_id or "").strip()
+        out = {"exit_ip": [], "proxy_session_id": []}
+        if not ip and not sid:
+            return out
+        with _LOCK:
+            for a in self.accounts:
+                if exclude_id and a["id"] == exclude_id:
+                    continue
+                if ip and normalize_exit_ip(a.get("exit_ip")) == ip:
+                    out["exit_ip"].append(a["id"])
+                if sid and (a.get("proxy_session_id") or "").strip() == sid:
+                    out["proxy_session_id"].append(a["id"])
+        return out
+
+    def is_schedulable(self, acc: dict) -> bool:
+        """pick_account 是否可把该账号交出去：排除禁用 / 过期 / IP 漂移 / 代理异常 / 强制代理下缺代理。"""
+        if not acc or not acc.get("enabled", True) or not acc.get("cookies"):
+            return False
+        state = acc.get("state") or ("healthy" if acc.get("ok") is True else "imported")
+        if state in UNUSABLE_STATES or acc.get("ip_drift"):
+            return False
+        if getattr(self.cfg, "require_proxy", False) and not acc.get("proxy"):
+            return False
+        return True
+
+    def mark_state(self, aid: str, state: str, reason: str = "") -> dict | None:
+        """显式记录账号状态（如 proxy_error / ip_drift / disabled）。"""
+        with _LOCK:
+            now_ts = int(time.time())
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a["state"] = state
+                    a["state_reason"] = (reason or "")[:300]
+                    a["state_at"] = now_ts
+                    _write(self.cfg.accounts_file, self.accounts)
+                    return a
+        return None
+
+    def append_ip_history(self, aid: str, entry: dict) -> dict | None:
+        """追加一条出口 IP 检测记录（保留最近 IP_HISTORY_LIMIT 条）。"""
+        with _LOCK:
+            for a in self.accounts:
+                if a["id"] == aid:
+                    hist = list(a.get("ip_history") or [])
+                    hist.append(dict(entry or {}))
+                    a["ip_history"] = hist[-IP_HISTORY_LIMIT:]
+                    _write(self.cfg.accounts_file, self.accounts)
+                    return a
+        return None
 
     @staticmethod
     def public_account(account: dict) -> dict:
@@ -261,7 +463,7 @@ class Store:
             now = int(time.time())
             excl = set(exclude_ids or [])
             live = [a for a in self.accounts
-                    if a.get("enabled", True) and a.get("cookies")
+                    if self.is_schedulable(a)
                     and a.get("ok") is not False and a["id"] not in excl]
             if not live:
                 return None
@@ -274,7 +476,7 @@ class Store:
             now = time.time()
             excl = set(exclude_ids or [])
             return any(
-                a.get("enabled", True) and a.get("cookies")
+                self.is_schedulable(a)
                 and a.get("ok") is not False
                 and a["id"] not in excl
                 and (a.get("video_cooldown_until") or 0) <= now
@@ -429,7 +631,7 @@ class Store:
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用或本次已尝试失败的账号）。"""
         with _LOCK:
             now = time.time()
-            live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
+            live = [a for a in self.accounts if self.is_schedulable(a)]
             if not live:
                 return None
             blocked = set(exclude_ids or [])
@@ -483,7 +685,14 @@ class Store:
             return acc
 
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
-        """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
+        """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。
+
+        契约 v2 状态机：
+          ok=True  → state=healthy（ip_drift 为真或 state=disabled 时保持不变），consecutive_failures=0
+          ok=False → state=expired，consecutive_failures+=1
+          ok=None  → 当前 state 不在 {expired, disabled, ip_drift, proxy_error} 时置 degraded，
+                     consecutive_failures+=1；其余状态与 ok 原样保留
+        """
         with _LOCK:
             now_ts = int(time.time())
             for a in self.accounts:
@@ -495,6 +704,24 @@ class Store:
                         # ponytail: 只信实际 Cookie 到期时间或原导入锚点，不凭检测成功虚推 48h。
                         a["expires_at"] = account_expiry(
                             a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
+                        a["consecutive_failures"] = 0
+                        if not a.get("ip_drift") and a.get("state") != "disabled":
+                            if a.get("state") != "healthy":
+                                a["state"] = "healthy"
+                                a["state_at"] = now_ts
+                            a["state_reason"] = ""
+                    elif ok is False:
+                        a["state"] = "expired"
+                        a["state_reason"] = (note or "keepalive auth failed")[:300]
+                        a["state_at"] = now_ts
+                        a["consecutive_failures"] = int(a.get("consecutive_failures") or 0) + 1
+                    else:
+                        cur = a.get("state") or ("healthy" if a.get("ok") is True else "imported")
+                        if cur not in ("expired", "disabled", "ip_drift", "proxy_error"):
+                            a["state"] = "degraded"
+                            a["state_reason"] = (note or "")[:300]
+                            a["state_at"] = now_ts
+                        a["consecutive_failures"] = int(a.get("consecutive_failures") or 0) + 1
                     if note:
                         a["note"] = note[:300]
                     a["checked_at"] = now_ts

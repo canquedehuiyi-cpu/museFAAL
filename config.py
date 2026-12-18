@@ -138,6 +138,42 @@ class Config:
     media_retention_days: int = field(
         default_factory=lambda: max(0, int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "0"))))
 
+    # ---- 隔离与出口 IP 治理（契约 v2，默认全部保持旧行为）----
+    # MUSE2API_REQUIRE_PROXY=1：强制代理模式，无代理的账号不可导入/调度/探测，绝不回退直连。
+    require_proxy: bool = field(
+        default_factory=lambda: _env("MUSE2API_REQUIRE_PROXY", "0").strip().lower() in ("1", "true", "yes", "on"))
+    # MUSE2API_PUBLIC_MODE=1：对外部署模式，强制 require_proxy=True 并打启动告警。
+    public_mode: bool = field(
+        default_factory=lambda: _env("MUSE2API_PUBLIC_MODE", "0").strip().lower() in ("1", "true", "yes", "on"))
+    # MUSE2API_IP_GUARD：出口 IP / 代理会话撞车时 enforce=409 拒绝、warn=放行并告警、off=不查。
+    ip_guard: str = field(
+        default_factory=lambda: (_env("MUSE2API_IP_GUARD", "enforce").strip() or "enforce").lower())
+    # MUSE2API_KEEPALIVE_INTERVAL：自动保活周期（秒，最小 30，默认 900）。
+    keepalive_interval: int = field(
+        default_factory=lambda: max(30, int(_env("MUSE2API_KEEPALIVE_INTERVAL", "900"))))
+    # MUSE2API_EXIT_IP_URLS：出口 IP 探测地址列表（逗号分隔，按顺序尝试）。
+    exit_ip_urls: str = field(
+        default_factory=lambda: _env(
+            "MUSE2API_EXIT_IP_URLS",
+            "https://api.ipify.org?format=json,https://ifconfig.me/ip"))
+    # MUSE2API_IP_CHECK_INTERVAL：自动出口 IP 复核周期（秒，默认 21600=6h，0 关闭）。
+    ip_check_interval: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_IP_CHECK_INTERVAL", "21600"))))
+
+    def __post_init__(self):
+        guard = str(self.ip_guard or "").strip().lower()
+        self.ip_guard = guard if guard in ("enforce", "warn", "off") else "enforce"
+        if self.public_mode:
+            self.require_proxy = True
+        if self.keepalive_interval < 30:
+            self.keepalive_interval = 30
+        if self.ip_check_interval < 0:
+            self.ip_check_interval = 0
+
+    @property
+    def exit_ip_url_list(self) -> list[str]:
+        return [u.strip() for u in str(self.exit_ip_urls or "").split(",") if u.strip()]
+
     @property
     def data_dir(self) -> str:
         return os.path.join(self.base_dir, "data")

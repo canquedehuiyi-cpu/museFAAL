@@ -322,6 +322,57 @@ def _open_public_ref_image(url: str):
     raise urllib.error.URLError("参考图重定向次数过多")
 
 
+def build_emulation_commands(fingerprint: dict | None) -> list[tuple[str, dict]]:
+    """把账号指纹翻译成 CDP Emulation 命令列表（纯函数，便于单测）。
+
+    fingerprint 形状：{ua, os, platform, lang, locale, timezone|tz, viewport: {width, height}}。
+    空字段跳过：UA/语言/平台全空则不下发 setUserAgentOverride；tz/locale 为空各自跳过；
+    视口缺失/非法时用 1440x900 兜底并夹到 [320, 4096] x [240, 4096]。
+    """
+    if not isinstance(fingerprint, dict) or not fingerprint:
+        return []
+
+    def _s(key: str) -> str:
+        v = fingerprint.get(key)
+        return v.strip() if isinstance(v, str) else ""
+
+    cmds: list[tuple[str, dict]] = []
+    ua = _s("ua")
+    lang = _s("lang")
+    platform = _s("platform") or _s("os")
+    if ua or lang or platform:
+        params: dict = {}
+        if ua:
+            params["userAgent"] = ua
+        if lang:
+            params["acceptLanguage"] = lang
+        if platform:
+            params["platform"] = platform
+        cmds.append(("Emulation.setUserAgentOverride", params))
+    tz = _s("timezone") or _s("tz")
+    if tz:
+        cmds.append(("Emulation.setTimezoneOverride", {"timezoneId": tz}))
+    locale = _s("locale")
+    if locale:
+        cmds.append(("Emulation.setLocaleOverride", {"locale": locale}))
+    vp = fingerprint.get("viewport") if isinstance(fingerprint.get("viewport"), dict) else {}
+
+    def _dim(val, default: int, lo: int, hi: int) -> int:
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            n = default
+        return max(lo, min(hi, n))
+
+    cmds.append(("Emulation.setDeviceMetricsOverride", {
+        "width": _dim(vp.get("width"), 1440, 320, 4096),
+        "height": _dim(vp.get("height"), 900, 240, 4096),
+        "deviceScaleFactor": 1,
+        "mobile": False,
+    }))
+    return cmds
+
+
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -387,6 +438,9 @@ class MuseEngine:
                 "--no-first-run", "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required",
                 "--window-size=1440,2400",
+                # 契约 v2 隔离：禁止 WebRTC 走非代理 UDP，关闭 QUIC 避免绕过 HTTP 代理
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--disable-quic",
                 f"--remote-debugging-port={self.cfg.cdp_port}",
                 "--remote-allow-origins=*",
                 f"--user-data-dir={self.cfg.profile_dir}",
@@ -530,8 +584,12 @@ class MuseEngine:
                 self._download_dirs.discard(directory)
             local.download_dir = None
 
-    def _open_page(self, proxy: dict | None = None):
+    def _open_page(self, proxy: dict | None = None, fingerprint: dict | None = None):
         """Create an isolated account context; never fall back to shared cookies."""
+        require_proxy = bool(getattr(self.cfg, "require_proxy", False))
+        if require_proxy and not proxy:
+            raise MuseProxyError(
+                "proxy_required: 强制代理模式（MUSE2API_REQUIRE_PROXY=1）下拒绝创建无代理的独立浏览器会话；未回退直连")
         if not self.browser:
             error = MuseProxyError if proxy else MuseGenerationError
             raise error("浏览器未连接，无法创建独立账号会话；未回退共享标签页")
@@ -569,6 +627,14 @@ class MuseEngine:
                 "behavior": "allow", "downloadPath": self._new_download_dir(),
                 "browserContextId": ctx_id,
             })
+            fp = fingerprint if fingerprint is not None else getattr(
+                self._ensure_local(), "fingerprint_snapshot", None)
+            if isinstance(fp, dict) and fp:
+                for method, params in build_emulation_commands(fp):
+                    try:
+                        page.send(method, params)
+                    except Exception as cmd_exc:  # noqa: BLE001
+                        log.warning("指纹模拟命令 %s 失败，继续使用默认环境: %s", method, cmd_exc)
             return page
         except Exception:
             if page:
@@ -778,19 +844,32 @@ class MuseEngine:
 
     @staticmethod
     def renew_one_tap_http(cookies: dict, expires: dict | None = None,
-                           proxy: dict | None = None) -> dict:
-        """独立调用 One-Tap 静默免密续签（严格遵循账号独立代理上下文）。"""
+                           proxy: dict | None = None,
+                           require_proxy: bool = False) -> dict:
+        """独立调用 One-Tap 静默免密续签（严格遵循账号独立代理上下文）。
+
+        require_proxy=True 且未提供 proxy 时直接抛 MuseProxyError，不发任何网络请求。
+        """
+        if require_proxy and not proxy:
+            raise MuseProxyError(
+                "proxy_required: 强制代理模式（MUSE2API_REQUIRE_PROXY=1）下拒绝无代理的 One-Tap 续签请求；未回退直连")
         with request_proxy_context(proxy) as proxy_options:
             return MuseEngine._renew_one_tap_with_proxy(cookies, expires, proxy, proxy_options)
 
     @staticmethod
     def renew_session_http(cookies: dict, expires: dict | None = None,
                            wake_vm: bool = True, proxy: dict | None = None,
-                           allow_one_tap: bool = True) -> dict:
+                           allow_one_tap: bool = True,
+                           require_proxy: bool = False) -> dict:
         """双层静默保活续签：
         1. 当 hatch_sess(<15d) / device(<15d) / one_tap(<30d) 进入续签窗口，或 /api/session 返回 401 时，
            自动调用原生 One-Tap 免密协议续签 hatch_sess (+30d) 与 __Host-hatch_one_tap (+90d)；
-        2. 调用 muse.ai/api/session 续签 hatch_vml (+48h)，并按需调用 /api/hatch/vm/wake 唤醒工作区 VM。"""
+        2. 调用 muse.ai/api/session 续签 hatch_vml (+48h)，并按需调用 /api/hatch/vm/wake 唤醒工作区 VM。
+
+        require_proxy=True 且未提供 proxy 时直接抛 MuseProxyError，不发任何网络请求。"""
+        if require_proxy and not proxy:
+            raise MuseProxyError(
+                "proxy_required: 强制代理模式（MUSE2API_REQUIRE_PROXY=1）下拒绝无代理的会话请求；未回退直连")
         import requests
         from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
 
@@ -1131,8 +1210,10 @@ class MuseEngine:
         now_ts = time.time()
         if not account_id or (now_ts - last_map.get(account_id, 0) > 600):
             try:
-                renewed = self.renew_session_http(cookies, expires, wake_vm=True,
-                                                  **({"proxy": proxy} if proxy else {}))
+                renew_kwargs = {"proxy": proxy} if proxy else {}
+                if getattr(self.cfg, "require_proxy", False):
+                    renew_kwargs["require_proxy"] = True
+                renewed = self.renew_session_http(cookies, expires, wake_vm=True, **renew_kwargs)
                 if renewed.get("cookies"):
                     cookies = renewed["cookies"]
                 if renewed.get("cookies_exp"):
@@ -1206,6 +1287,112 @@ class MuseEngine:
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
         self._close_page()
+
+    # ---------------- 出口泄漏检测（leak-check） ----------------
+    # 在同一隔离上下文中建立无 ICE 服务器的 RTCPeerConnection，收集全部 ICE 候选。
+    _WEBRTC_PROBE_JS = """
+(() => new Promise((resolve) => {
+  const out = [];
+  let finished = false;
+  let pc = null;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    try { if (pc) pc.close(); } catch (e) {}
+    resolve(out);
+  };
+  try { pc = new RTCPeerConnection({iceServers: []}); } catch (e) { return resolve(out); }
+  pc.onicecandidate = (ev) => {
+    if (!ev.candidate) return finish();
+    out.push(ev.candidate.candidate || '');
+  };
+  try {
+    pc.createDataChannel('probe');
+    pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => {});
+  } catch (e) {}
+  setTimeout(finish, 3500);
+  setTimeout(finish, 6000);
+})()
+"""
+
+    @staticmethod
+    def _parse_exit_ip(text: str) -> str:
+        """从出口 IP 探测响应文本里解析 IP（JSON {"ip": ...} 或纯文本），非法返回空串。"""
+        s = (text or "").strip()
+        if not s:
+            return ""
+        if s.startswith("{"):
+            try:
+                data = json.loads(s)
+                if isinstance(data, dict):
+                    s = str(data.get("ip") or data.get("origin") or "").strip()
+            except Exception:  # noqa: BLE001
+                pass
+        tokens = s.replace(",", " ").split()
+        for tok in tokens:
+            try:
+                return str(ipaddress.ip_address(tok.strip()))
+            except ValueError:
+                continue
+        return ""
+
+    def leak_check(self, proxy: dict | None = None, fingerprint: dict | None = None,
+                   exit_ip_urls: list[str] | None = None) -> dict:
+        """在隔离上下文里实测出口 IP 并探测 WebRTC 候选（用于 /admin/accounts/{aid}/leak-check）。
+
+        - 出口 IP：按 exit_ip_urls 顺序在页面里打开探测地址，解析首个合法 IP；
+        - WebRTC：在页面内建立无 ICE 服务器的 RTCPeerConnection，收集 icecandidate；
+        - 结束后始终关闭隔离上下文。探测失败以 errors 返回，由调用方归类为 ok=false。
+        """
+        if getattr(self.cfg, "require_proxy", False) and not proxy:
+            raise MuseProxyError(
+                "proxy_required: 强制代理模式（MUSE2API_REQUIRE_PROXY=1）下拒绝无代理的泄漏检测；未回退直连")
+        urls = [u for u in (exit_ip_urls or []) if u] or ["https://api.ipify.org?format=json"]
+        errors: list[str] = []
+        observed = ""
+        candidates: list[str] = []
+        page = None
+        try:
+            page = self._open_page(proxy=proxy, fingerprint=fingerprint)
+            self.page = page
+            self._ensure_local().proxy_config = proxy
+            for url in urls:
+                try:
+                    page.send("Page.navigate", {"url": url})
+                    deadline = time.monotonic() + 15.0
+                    body = ""
+                    while time.monotonic() < deadline:
+                        try:
+                            state = page.js(
+                                "({ready: document.readyState, body: document.body ? document.body.innerText : ''})")
+                        except Exception:  # noqa: BLE001
+                            state = None
+                        if isinstance(state, dict) and state.get("ready") in ("interactive", "complete") \
+                                and (state.get("body") or "").strip():
+                            body = state["body"]
+                            break
+                        time.sleep(0.25)
+                    ip = self._parse_exit_ip(body)
+                    if ip:
+                        observed = ip
+                        break
+                    errors.append(f"{url}: 响应中未解析到 IP")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{url}: {exc}")
+            try:
+                raw = page.js(self._WEBRTC_PROBE_JS, await_promise=True, timeout=20)
+                if isinstance(raw, list):
+                    candidates = [str(c) for c in raw if c]
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"webrtc: {exc}")
+        finally:
+            self.close_current_page()
+        host_candidates = [c for c in candidates if re.search(r"\btyp\s+host\b", c)]
+        return {"exit_ip_observed": observed,
+                "webrtc_candidates": candidates,
+                "webrtc_host_candidates": len(host_candidates),
+                "webrtc_host_candidate_list": host_candidates,
+                "errors": errors}
 
     def refresh(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         self._close_page()
