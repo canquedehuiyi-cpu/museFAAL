@@ -3606,12 +3606,18 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
             res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=True,
                                             proxy=_account_proxy(acc),
                                             require_proxy=_require_proxy_mode())
+            # 观测字段（L3）：优先记免密 One-Tap 续签，其次 VM 唤醒，两者都未发生记 none。
+            renew_type = ("one_tap" if res.get("one_tap_renewed")
+                          else ("vm" if res.get("wake_ok") else "none"))
+            now_ts = int(time.time())
             store.update_account(
                 aid,
                 cookies=res["cookies"],
                 cookies_exp=res["cookies_exp"],
                 ok=True if res.get("ok") else False,
-                synced_at=int(time.time()),
+                synced_at=now_ts,
+                last_renew_type=renew_type,
+                last_renew_at=now_ts,
             )
             vm_state = res.get("vm_state") or "RUNNING"
             ot_note = "免密续签30天 · " if res.get("one_tap_renewed") else ""

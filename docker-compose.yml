@@ -7,13 +7,18 @@ services:
     container_name: muse2api
     init: true
     restart: always
+    # 只绑定宿主回环：容器内 uvicorn 监听 0.0.0.0（见 Dockerfile CMD），
+    # 对外入口只能经由宿主机上的 Caddy/Nginx 反代（见 deploy/）。
     ports:
-      - "18610:18610"
+      - "127.0.0.1:18610:18610"
     environment:
       # 管理与 API 鉴权 Key（从 .env 或宿主环境读取，留空则自动生成）
       - MUSE2API_KEY=${MUSE2API_KEY:-}
       # 服务对外基准 URL，如 https://your-domain.com（留空则管理前端自动检测当前域名）
       - MUSE2API_PUBLIC_BASE=
+      # 对外部署硬性要求：公开模式 + 强制代理（PUBLIC_MODE=1 会联动 REQUIRE_PROXY=1）
+      - MUSE2API_PUBLIC_MODE=1
+      - MUSE2API_REQUIRE_PROXY=1
       # 超时配置（秒）
       - MUSE2API_IMAGE_TIMEOUT=240
       - MUSE2API_VIDEO_TIMEOUT=600
@@ -21,4 +26,10 @@ services:
     volumes:
       # 持久化账号配置、任务日志及媒体文件
       - ./data:/app/data
+      # 持久化浏览器 profile（Dockerfile 创建的 /root/muse2api-profiles，
+      # 即容器内默认 MUSE2API_PROFILE_ROOT = $HOME/muse2api-profiles）
+      - muse2api-profiles:/root/muse2api-profiles
     shm_size: '2gb' # 保证 Chromium 渲染多标签页时不因 /dev/shm 耗尽崩溃
+
+volumes:
+  muse2api-profiles:

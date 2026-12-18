@@ -14,7 +14,7 @@ import uuid
 
 import pytest
 
-from v2_support import (HOME, app, clean_state, engine_module, make_proxy, patch, post,
+from v2_support import (HOME, app, clean_state, engine_module, get, make_proxy, patch, post,
                         reset_keepalive_globals, store_module)
 from config import Config  # noqa: E402  (v2_support puts the repo root on sys.path)
 
@@ -320,6 +320,46 @@ def test_probe_account_sync_maps_outcomes_to_states(monkeypatch):
     acc = app.store.get_account(aid)
     assert acc["state"] == "healthy" and acc["consecutive_failures"] == 0
     assert acc["state_reason"] == ""
+
+
+def test_probe_account_sync_records_last_renew_type_and_at(monkeypatch):
+    aid = app.store.add_account({"hatch_sess": "s"}, "renew", proxy=make_proxy())["id"]
+    assert app.store.get_account(aid)["last_renew_type"] == ""
+    assert app.store.get_account(aid)["last_renew_at"] is None
+
+    def fake_renew(one_tap, wake):
+        def _fake(cookies, expires=None, wake_vm=True, proxy=None, require_proxy=False):
+            return {"cookies": {"hatch_sess": "s2"}, "cookies_exp": {}, "ok": True,
+                    "vm_id": "vm-1", "vm_state": "RUNNING", "wake_ok": wake,
+                    "one_tap_renewed": one_tap}
+        return _fake
+
+    # one_tap wins over wake; wake alone -> vm; neither -> none
+    cases = [((True, True), "one_tap"), ((True, False), "one_tap"),
+             ((False, True), "vm"), ((False, False), "none")]
+    t0 = int(time.time())
+    for (one_tap, wake), expected in cases:
+        monkeypatch.setattr(app.engine, "renew_session_http", fake_renew(one_tap, wake))
+        res = app._probe_account_sync(aid, False)
+        assert res["ok"] is True
+        acc = app.store.get_account(aid)
+        assert acc["last_renew_type"] == expected, (one_tap, wake)
+        assert t0 - 2 <= acc["last_renew_at"] <= int(time.time()) + 2
+        entry = next(a for a in get("/admin/accounts").json()["accounts"] if a["id"] == aid)
+        assert entry["last_renew_type"] == expected
+        assert entry["last_renew_at"] == acc["last_renew_at"]
+
+    # a failed probe leaves the last successful renew record untouched
+    prev = app.store.get_account(aid)["last_renew_at"]
+
+    def raising(*_a, **_k):
+        raise engine_module.MuseAuthError("401 Invalid session")
+
+    monkeypatch.setattr(app.engine, "renew_session_http", raising)
+    res = app._probe_account_sync(aid, False)
+    assert res["ok"] is False
+    acc = app.store.get_account(aid)
+    assert acc["last_renew_type"] == "none" and acc["last_renew_at"] == prev
 
 
 def test_wake_keepalive_sets_event_when_no_loop_is_running():

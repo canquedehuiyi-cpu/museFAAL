@@ -148,7 +148,7 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
    ```
 
 4. **访问管理面板**：
-   打开浏览器访问：`http://<你的服务器IP>:18610/admin?key=<你的MUSE2API_KEY>`
+   容器端口只绑定在宿主回环 `127.0.0.1:18610`（对外入口由前置网关提供，见下文部署要点与 `docs/RUNBOOK.md`）。管理页走 SSH 隧道访问：`ssh -L 18610:127.0.0.1:18610 <服务器>`，再打开 `http://127.0.0.1:18610/admin`（不要用 `?key=`，见下文）。
 
 ---
 
@@ -175,18 +175,16 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
    sudo systemctl enable --now muse2api
    ```
 
-4. **Nginx 反向代理配置（重要：防止 502 超时与流式卡顿）**：
-   如使用 Nginx / 宝塔 / 1Panel 反代，务必将 `proxy_read_timeout` 调大至 `600s` 并关闭 `proxy_buffering`（详见 `deploy/nginx.example.conf`）：
+4. **Nginx 前置网关配置（重要：防止 502 超时与流式卡顿）**：
+   对外部署请直接使用 `deploy/nginx.example.conf`（仅放行 `/v1/*`、前置 key 校验并覆盖为内部 key、`limit_req` 限流、`proxy_buffering off`、`proxy_read_timeout 720s`、`client_max_body_size 64m`）；即使用宝塔 / 1Panel 做本机反代，也至少要关闭 `proxy_buffering` 并把 `proxy_read_timeout` 调到 `600s` 以上。密钥文件与完整步骤见 `docs/RUNBOOK.md` §1。
    ```nginx
-   location / {
+   # 最少需要（完整对外网关示例见 deploy/nginx.example.conf）
+   location /v1/ {
        proxy_pass http://127.0.0.1:18610;
-       proxy_read_timeout 600s;      # 避免生图/视频耗时较长被 Nginx 报 502 Bad Gateway
-       proxy_send_timeout 600s;
+       proxy_read_timeout 720s;      # 避免生图/视频耗时较长被 Nginx 报 502 Bad Gateway
+       proxy_send_timeout 720s;
        proxy_buffering off;          # 保证 SSE 对话流式打字机 0 延迟吐字
-       client_max_body_size 200M;    # 支持视频/音频等大参考素材上传
-       proxy_set_header Host $host;
-       proxy_set_header X-Real-IP $remote_addr;
-       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       client_max_body_size 64m;     # 参考图 data URL 可能较大
    }
    ```
 
@@ -231,6 +229,16 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
 - **`usage` 恒为 0**：muse.ai 网页不返回 token 数。需要计量时在网关侧按请求计数，或定期读 `POST /admin/accounts/{id}/quota` 的周额度百分比（约 8 秒，会占用生成锁，别频繁调）。
 
 > English summary: bind to 127.0.0.1 and put a reverse proxy in front that checks a separate front key and swaps it for `MUSE2API_KEY` (the admin key); open `/admin` without `?key=` (it lands in access logs) and paste the key into the page; pass self-hosted reference images as data URLs (private/loopback URLs are rejected by design); `202` from `/v1/images/tasks` means accepted, poll it; with one account, concurrency > 1 only costs memory (code default is 8 when unset); set `MUSE2API_MANAGED_DEPLOYMENT=1` for pinned deployments; `usage` is always 0, meter elsewhere.
+
+### 运维手册、网关示例与备份/告警脚本
+
+- **运维手册（RUNBOOK）**：`docs/RUNBOOK.md` —— 首次部署必需环境变量清单与单实例/禁多 worker 说明、启停/升级/回滚、新增账号、失效/代理异常/IP 漂移处置、内部 key 与前置 key 轮换、备份/恢复演练、故障速查，附 M5 观测表模板。
+- **网关示例（静态交付，上线前用 `nginx -t` / `caddy validate` 校验）**：
+  - `deploy/nginx.example.conf`：仅放行 `/v1/*`（`/v1/media/*` 的 GET/HEAD 免前置 key）、前置 key 校验后覆盖为内部 key、`proxy_buffering off`、`proxy_read_timeout 720s`、`client_max_body_size 64m`、`limit_req` 限流（429 + `Retry-After: 60`）；front key 与内部 key 放在 `include` 的 600 权限密钥文件里，不落明文；其余路径 404。
+  - `deploy/Caddyfile.example`：同一口径的 Caddy 版（自动 HTTPS、`request_body { max_size 64MB }`、`flush_interval -1`、`read_timeout 720s`）；Caddy 标准版无内置限流，见文件内注释。
+  - `deploy/muse2api.service`（`--host 127.0.0.1`、`MUSE2API_PUBLIC_MODE=1`、`MUSE2API_REQUIRE_PROXY=1`）与 `docker-compose.yml`（`127.0.0.1:18610:18610`、同上两项 env、profile 持久卷）已按对外部署要求更新；依赖可用 `pip install -r requirements.lock` 锁定版本。
+- **备份**：`python tools/muse2api_backup.py --home <home> --profile-root <profile_root> --out <dir> --keep 7`（仅标准库）。打包 `data/accounts.json`、`data/tasks.json` 与 `profile_root` 为 `muse2api-backup-YYYYmmdd-HHMMSS.zip`（内含 `manifest.json` 记录每个文件的 size/sha256；不含 `.env`/密钥；先写 `.tmp` 再原子改名，POSIX 权限 600；生成后回读校验；按 `--keep` 删除最旧；stdout 输出 JSON 摘要；无备份目标 exit 1）。恢复与演练步骤见 `docs/RUNBOOK.md` §6。
+- **告警**：`MUSE2API_URL=http://127.0.0.1:18610 MUSE2API_KEY=<key> python tools/muse2api_alert_check.py`（仅标准库）。只读 `GET /admin/accounts`：启用账号 `state` ∈ {`expired`, `proxy_error`, `ip_drift`}，或 `last_keepalive` 超过 2×`MUSE2API_KEEPALIVE_INTERVAL`（从未保活成功的按 `created_at` 同窗口判定并写明规则）即输出告警行并 exit 2；正常 exit 0；请求/解析失败 exit 1；不打印 key/cookies/密码。
 
 ---
 
@@ -431,6 +439,8 @@ POST /admin/accounts/{account_id}/leak-check
 > **运维提示（F7）**：`leak-check` 全程持有 `GEN_LOCK` 与账号租约，最坏约 50 秒以上，期间其他生成请求会排队等待；它属于低频管理操作，建议在低峰时段执行（当前版本不改变该锁结构）。
 
 **指纹模拟**：`fingerprint` 非空的账号在创建隔离浏览器上下文后会经 CDP 下发 `Emulation.setUserAgentOverride` / `Emulation.setTimezoneOverride` / `Emulation.setLocaleOverride` / `Emulation.setDeviceMetricsOverride`（空字段跳过；视口夹到 320–4096 × 240–4096，默认 1440×900；单条命令失败仅告警并继续）。浏览器启动参数追加 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `--disable-quic`，降低 WebRTC/QUIC 绕过代理暴露真实 IP 的风险。
+
+**续签观测字段**：每次保活成功（`renew_session_http` 成功路径）会写入 `last_renew_type`（`one_tap` = 免密 One-Tap 续签成功，优先；否则 `vm` = VM 唤醒成功；两者都未发生为 `none`）与 `last_renew_at`（Unix 秒），并在 `GET /admin/accounts` 回显；失败的保活不会覆盖上次成功记录。
 
 **`POST /admin/accounts/{account_id}/relogin` 语义**：路由保留不变，但它只做**登录态复检**（经账号代理核对会话是否仍有效并同步状态），**不会重新登录**账号；失效账号需要重新走导入流程。
 

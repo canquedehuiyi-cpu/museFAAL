@@ -11,12 +11,19 @@ WorkingDirectory=/opt/muse2api
 Environment=HOME=/home/ubuntu
 Environment=PATH=/snap/bin:/usr/local/bin:/usr/bin:/bin
 Environment=MUSE2API_HOME=/opt/muse2api
+# 对外部署硬性要求：只监听回环，由本机反代(Caddy/Nginx)对外提供入口；
+# 强制代理 + 公开模式（PUBLIC_MODE=1 会联动 REQUIRE_PROXY=1）。
+# 注意：下方 EnvironmentFile 中的同名变量会覆盖这里的值，.env 里请保持一致。
+Environment=MUSE2API_HOST=127.0.0.1
 Environment=MUSE2API_PORT=18610
+Environment=MUSE2API_PUBLIC_MODE=1
+Environment=MUSE2API_REQUIRE_PROXY=1
 Environment=MUSE2API_CDP_PORT=19210
 Environment=MUSE2API_CHROMIUM=/snap/bin/chromium
 Environment=MUSE2API_HOME_DIR=/home/ubuntu
 EnvironmentFile=-/opt/muse2api/.env
-ExecStart=/opt/muse2api/venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 18610
+# 单实例，禁用多 worker（GEN_LOCK / 账号租约 / 保活循环都是进程内状态）
+ExecStart=/opt/muse2api/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18610
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

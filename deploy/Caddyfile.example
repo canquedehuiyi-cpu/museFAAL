@@ -1,0 +1,103 @@
+# ============================================================================
+# MUSE2API Caddy 前置网关配置示例（公开部署，静态交付）
+# ============================================================================
+# 状态：未在本机实跑（本机无 Caddy / 无真实域名），仅静态交付；上线前请用
+#       `caddy validate --config Caddyfile --adapter caddyfile` 并替换占位符。
+#
+# 拓扑：Internet -> https://api.example.com (本配置) -> http://127.0.0.1:18610
+#   - 仅放行 /v1/*；/v1/media/*（GET/HEAD）按 README 口径免前置 key；其余一律 404
+#     （/admin、/admin.html、/、/docs 等管理面绝不外露；管理页走 SSH 隧道）
+#   - 下游只拿到前置 key（MUSE_FRONT_KEY）；本网关校验后把 Authorization 覆盖为
+#     内部 key（MUSE2API_KEY = admin key），内部 key 永不下发
+#   - muse2api 必须同时满足：MUSE2API_HOST=127.0.0.1、MUSE2API_REQUIRE_PROXY=1
+#     （或 MUSE2API_PUBLIC_MODE=1）；deploy/muse2api.service 已按此设置
+#
+# 两把 key 都从环境变量读取（Caddy 用 {$VAR} 展开），文件里不写明文：
+#   systemd:  EnvironmentFile=/etc/caddy/muse2api.env   (chmod 600)
+#   MUSE_FRONT_KEY=<高熵随机串，>=32 字节，发给下游>
+#   MUSE2API_KEY=<muse2api 内部 key，m2a_ 开头；切勿与 MUSE_FRONT_KEY 相同>
+#   （MUSE2API_KEY 未设置时占位符展开为空串，Caddy 会拒绝启动或转发错误凭据，
+#    请务必在启动前导出这两个变量。）
+#
+# 部署注意：
+#   - 域名占位符 api.example.com 换成真实域名后，Caddy 会自动申请/续期 HTTPS 证书
+#     （需 80/443 可达；也可在全局块配 email 接收 Let's Encrypt 通知）。
+#   - 防火墙只开 80/443 + SSH；18610 只监听 127.0.0.1。
+# ============================================================================
+
+{
+	# 可选：Let's Encrypt 通知邮箱与自动 HTTPS（默认开启自动 HTTPS）
+	# email ops@example.com
+}
+
+api.example.com {
+	# 请求体上限：参考图 data URL 可能较大（README/施工口径 64MB；nginx 示例同为 64m）
+	request_body {
+		max_size 64MB
+	}
+
+	# ---- /v1/media/*：免前置 key（沿用 README 口径；媒体名不可猜，持有链接即可访问）----
+	@media {
+		method GET HEAD
+		path /v1/media/*
+	}
+	handle @media {
+		reverse_proxy 127.0.0.1:18610 {
+			# 清掉下游可能自带的 Authorization，不把任何 key 透传给后端
+			header_up -Authorization
+			flush_interval -1
+			transport http {
+				read_timeout 720s
+			}
+		}
+	}
+
+	# ---- 其余 /v1/*：必须带前置 key；校验通过后覆盖为内部 key 转发 ----
+	# 说明：下游若误拿到或误传内部 key，这里也要求它等于 MUSE_FRONT_KEY，内部 key 同样不被接受。
+	# 双 key 过渡（轮换前置 key）：再加一个 @authed_next 命名匹配器 + 一份相同的
+	# handle @authed_next 转发块即可，两张 front key 同时有效；下线旧 key 时删掉对应块。
+	@authed {
+		path /v1/*
+		header Authorization "Bearer {$MUSE_FRONT_KEY}"
+	}
+	handle @authed {
+		reverse_proxy 127.0.0.1:18610 {
+			header_up Authorization "Bearer {$MUSE2API_KEY}"
+			flush_interval -1
+			transport http {
+				read_timeout 720s
+			}
+		}
+	}
+
+	# ---- 其余一切路径（/admin*、/、/docs、/healthz 等）：404 ----
+	handle {
+		respond 404
+	}
+
+	# ---- 日志 ----
+	# Caddy 的访问日志默认不记录请求头（Authorization 不会进日志），不要为一句话开启
+	# log_credentials：https://caddyserver.com/docs/caddyfile/directives/log（该选项会记录凭据）。
+	# 需要落盘时打开下面这段（路径按需调整）：
+	# log {
+	# 	output file /var/log/caddy/muse2api-access.log {
+	# 		roll_size 50mb
+	# 		roll_keep 14
+	# 	}
+	# 	format console
+	# }
+
+	# ---- 限流（默认未启用）----
+	# Caddy 标准版没有内置限流指令；二选一：
+	#   a) 使用社区插件 caddy-ratelimit（github.com/mholt/caddy-ratelimit），例如：
+	#        rate_limit {
+	#            zone muse_v1 {
+	#                key {http.request.header.Authorization}
+	#                events 60
+	#                window 1m
+	#            }
+	#        }
+	#      并配 `handle_errors { ... respond 429 }` 自行补 Retry-After；
+	#   b) 直接改用 deploy/nginx.example.conf（已内置 limit_req + 429 + Retry-After）。
+	# 限流键建议按凭据哈希或来源维度，不要把 key 明文写进 access log。
+}
