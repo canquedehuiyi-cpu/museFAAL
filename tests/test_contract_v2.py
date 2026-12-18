@@ -172,5 +172,22 @@ def test_invalid_exit_ip_rejected_and_ipv6_is_canonicalised():
     assert app.store.get_account(aid)["exit_ip"] == "2001:db8::1"
 
 
+def test_invite_max_count_out_of_range_rejected():
+    for bad in (-5, 1001):
+        resp = post("/admin/accounts", {"cookies": {"hatch_sess": "x"}, "invite_max_count": bad})
+        assert resp.status_code == 422, (bad, resp.status_code)
+    assert len(app.store.accounts) == 0
+    for i, good in enumerate((0, 1000)):
+        resp = post("/admin/accounts", {"cookies": {"hatch_sess": f"x{i}"},
+                                        "invite_max_count": good})
+        assert resp.status_code == 200, (good, resp.body)
+        aid = resp.json()["added"][0]["id"]
+        assert app.store.get_account(aid)["invite_max_count"] == good
+    # omitted stays None for legacy clients
+    resp = post("/admin/accounts", {"cookies": {"hatch_sess": "x3"}})
+    assert resp.status_code == 200
+    assert app.store.get_account(resp.json()["added"][0]["id"])["invite_max_count"] is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

@@ -14,7 +14,7 @@ import uuid
 
 import pytest
 
-from v2_support import (HOME, app, clean_state, engine_module, make_proxy,
+from v2_support import (HOME, app, clean_state, engine_module, make_proxy, patch, post,
                         reset_keepalive_globals, store_module)
 from config import Config  # noqa: E402  (v2_support puts the repo root on sys.path)
 
@@ -71,10 +71,19 @@ def test_touch_keepalive_transitions():
     assert a["consecutive_failures"] == 0 and a["last_keepalive"] > 0
 
     # disabled: ok=True keeps disabled
-    app.store.update_account(aid, ip_drift=False, state="disabled")
+    app.store.update_account(aid, ip_drift=False, state="disabled", state_reason="管理员禁用")
     before_ka = acc()["last_keepalive"]
     app.store.touch_keepalive(aid, True, "still disabled")
     assert acc()["state"] == "disabled" and acc()["last_keepalive"] >= before_ka
+
+    # disabled is admin intent: mark_state("proxy_error") / touch(False) must not overwrite it (F5)
+    app.store.mark_state(aid, "proxy_error", "proxy failed")
+    assert acc()["state"] == "disabled" and acc()["state_reason"] == "管理员禁用"
+    app.store.touch_keepalive(aid, False, "401 invalid session")
+    a = acc()
+    assert a["state"] == "disabled" and a["consecutive_failures"] == 1
+    assert a["note"] == "401 invalid session"
+    app.store.update_account(aid, state="healthy", state_reason="", consecutive_failures=0)
 
     # proxy_error: ok=None does not downgrade proxy_error, failure counted
     app.store.mark_state(aid, "proxy_error", "proxy failed")
@@ -400,6 +409,166 @@ def test_auto_ip_check_due_and_sync(monkeypatch):
     assert app.KEEPALIVE_STATE["ip_check_last_run"] > 0
     assert app.KEEPALIVE_STATE["ip_check_last_result"]["drifted"] == [drift]
     assert bare and disabled  # skipped because no proxy / disabled
+
+
+def test_run_keepalive_backoff_applies_to_previously_successful_account(monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(app.CFG, "keepalive_interval", 30)
+    aid = app.store.add_account({"hatch_sess": "s"}, "was-ok")["id"]
+    # 成功过一次（last_keepalive 很旧）之后连续失败，checked_at 随最近一次探测刷新到 10s 前
+    app.store.update_account(aid, last_keepalive=now - 7 * 3600, consecutive_failures=1,
+                             checked_at=now - 10, ok=False, expires_at=now - 3600,
+                             state="expired")
+    calls = []
+
+    def fake_probe(a, check_quota=False):
+        calls.append(a)
+        return {"ok": True, "id": a}
+
+    monkeypatch.setattr(app, "_probe_account_sync", fake_probe)
+
+    async def no_sleep(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(app.asyncio, "sleep", no_sleep)
+    reset_keepalive_globals()
+    summary = asyncio.run(app.run_keepalive_all(force=False))
+    assert calls == [] and summary["refreshed_count"] == 0
+    skipped = {row["id"]: row["reason"] for row in summary["skipped"]}
+    assert skipped[aid].startswith("backoff:") and "连续失败 1 次" in skipped[aid]
+
+    # 退避窗口（30s）过后可再次尝试；旧实现 last_attempt=last_keepalive 会立即重试，永不退避
+    app.store.update_account(aid, checked_at=now - 1000)
+    reset_keepalive_globals()
+    summary = asyncio.run(app.run_keepalive_all(force=False))
+    assert calls == [aid] and summary["refreshed_count"] == 1
+
+    # force=True 不受退避影响
+    calls.clear()
+    app.store.update_account(aid, checked_at=now - 5)
+    reset_keepalive_globals()
+    summary = asyncio.run(app.run_keepalive_all(force=True))
+    assert calls == [aid] and summary["refreshed_count"] == 1
+
+
+def test_mark_state_validates_and_disabled_survives_failures_until_reenabled(monkeypatch):
+    aid = app.store.add_account({"hatch_sess": "s"}, "to-disable", proxy=make_proxy())["id"]
+    assert patch(f"/admin/accounts/{aid}", {"enabled": False}).json()["state"] == "disabled"
+
+    # invalid states are rejected loudly and leave the account untouched
+    for bogus in ("bogus", "", "DISABLED", "OK", None):
+        with pytest.raises(ValueError):
+            app.store.mark_state(aid, bogus, "x")
+    assert app.store.get_account(aid)["state"] == "disabled"
+
+    # runtime errors never overwrite the admin's disabled state
+    app.store.mark_state(aid, "proxy_error", "proxy failed")
+    app.store.touch_keepalive(aid, False, "401 invalid session")
+    acc = app.store.get_account(aid)
+    assert acc["state"] == "disabled" and acc["state_reason"] == "管理员禁用"
+    assert acc["consecutive_failures"] == 1 and acc["ok"] is False
+    assert acc["note"] == "401 invalid session"
+
+    # no-proxy fail-fast paths (require_proxy) on a disabled account keep it disabled
+    bare = app.store.add_account({"hatch_sess": "s"}, "bare-disabled")["id"]
+    assert patch(f"/admin/accounts/{bare}", {"enabled": False}).status_code == 200
+    monkeypatch.setattr(app.CFG, "require_proxy", True)
+    r = post(f"/admin/accounts/{bare}/test")
+    assert r.status_code == 200 and r.json()["ok"] is False and r.json()["error"] == "proxy_required"
+    r = post(f"/admin/accounts/{bare}/quota")
+    assert r.status_code == 400 and "proxy_required" in r.json()["detail"]
+    assert app.store.get_account(bare)["state"] == "disabled"
+
+    def raising_proxy(*_a, **_k):
+        raise engine_module.MuseProxyError("proxy_required: fixture")
+
+    monkeypatch.setattr(app.engine, "renew_session_http", raising_proxy)
+    res = app._probe_account_sync(bare, False)
+    assert res["ok"] is False and res.get("error_code") == "proxy_required"
+    assert app.store.get_account(bare)["state"] == "disabled"
+
+    # re-enabling via PATCH restores scheduling
+    monkeypatch.setattr(app.CFG, "require_proxy", False)
+    resp = patch(f"/admin/accounts/{aid}", {"enabled": True})
+    assert resp.status_code == 200, resp.body
+    acc = app.store.get_account(aid)
+    assert acc["state"] in ("imported", "healthy") and acc["state_reason"] == ""
+    assert app.store.is_schedulable(acc) is True
+    picked = app.store.pick_account(record_use=False)
+    assert picked is not None and picked["id"] == aid
+
+
+def test_ip_drift_state_survives_auth_failure_and_is_cleared_by_proxy_check(monkeypatch):
+    aid = app.store.add_account({"hatch_sess": "s"}, "drift", proxy=make_proxy())["id"]
+    app.store.update_account(aid, exit_ip="203.0.113.77", state="ip_drift", ip_drift=True,
+                             state_reason="出口 IP 漂移：期望 203.0.113.77，实测 198.51.100.9")
+    app.store.touch_keepalive(aid, False, "保活认证失败: 401 Invalid session")
+    acc = app.store.get_account(aid)
+    assert acc["state"] == "ip_drift" and acc["ip_drift"] is True
+    assert acc["state_reason"].startswith("出口 IP 漂移")
+    assert acc["consecutive_failures"] == 1 and acc["ok"] is False
+
+    # _exit_ip_check_sync still clears the drift because state == "ip_drift"
+    monkeypatch.setattr(app, "_fetch_exit_ip", lambda proxy=None, urls=None: ("203.0.113.77", ""))
+    res = post(f"/admin/accounts/{aid}/proxy/check").json()
+    assert res["ok"] is True and res["matched"] is True
+    acc = app.store.get_account(aid)
+    assert acc["state"] == "healthy" and acc["ip_drift"] is False and acc["state_reason"] == ""
+
+
+def test_keepalive_loop_survives_timeout_and_wake_from_thread(monkeypatch):
+    async def scenario():
+        reset_keepalive_globals()
+        calls = []
+
+        async def fake_run(force=False):
+            calls.append(force)
+            if len(calls) >= 3:
+                raise asyncio.CancelledError
+            return {}
+
+        monkeypatch.setattr(app, "run_keepalive_all", fake_run)
+        monkeypatch.setattr(app, "_cleanup_storage_sync", lambda: {})
+        monkeypatch.setattr(app, "_check_update_sync", lambda *a, **k: {})
+        monkeypatch.setattr(app, "_warmup_browser_sync", lambda: None)
+        monkeypatch.setattr(app, "_auto_ip_check_due", lambda now_ts=None: False)
+        monkeypatch.setattr(app.CFG, "keepalive_interval", 3600)
+        monkeypatch.setattr(app.CFG, "ip_check_interval", 0)
+        real_wait_for = asyncio.wait_for
+        wait_timeouts = []
+
+        async def quick_first_wait_for(aw, timeout=None):
+            wait_timeouts.append(timeout)
+            if len(wait_timeouts) == 1 and timeout and timeout > 0.1:
+                timeout = 0.05  # 只把第一轮等待压成 0.05s：模拟 wait_for 超时后循环继续
+            return await real_wait_for(aw, timeout=timeout)
+
+        monkeypatch.setattr(app.asyncio, "wait_for", quick_first_wait_for)
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(app._keepalive_loop())
+        deadline = loop.time() + 10
+        while len(calls) < 1 and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert app.KEEPALIVE_LOOP is loop
+        # 第一轮 wait_for 超时后循环不退出，继续第二轮（等 3600s 之前先等它进入等待）
+        while len(calls) < 2 and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert calls == [False, False], "loop must keep iterating after wait_for timeout"
+        await asyncio.sleep(0.05)
+        assert len(wait_timeouts) == 2 and wait_timeouts[1] == 3600
+        # 从工作线程（POST 路由所在线程）唤醒：call_soon_threadsafe(set) 短路 3600s 等待
+        started = loop.time()
+        await asyncio.to_thread(app._wake_keepalive)
+        with pytest.raises(asyncio.CancelledError):
+            await real_wait_for(task, timeout=5)
+        elapsed = loop.time() - started
+        assert calls == [False, False, False]
+        assert elapsed < 2, f"thread-safe wake did not short-circuit the wait ({elapsed:.2f}s)"
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        reset_keepalive_globals()
 
 
 if __name__ == "__main__":

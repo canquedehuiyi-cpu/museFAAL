@@ -323,5 +323,43 @@ def test_engine_leak_check_closes_page_when_open_page_fails(monkeypatch):
     assert eng.page is None
 
 
+def test_leak_check_first_bind_respects_ip_guard(monkeypatch):
+    holder = _new_account(exit_ip="203.0.113.70")
+    binder = _new_account(exit_ip="")
+    _fake_engine(monkeypatch, _leak_result(observed="203.0.113.70"))
+
+    # enforce: 409 ip_conflict, no exit_ip binding, GEN_LOCK and lease released
+    resp = post(f"/admin/accounts/{binder}/leak-check")
+    assert resp.status_code == 409
+    assert "ip_conflict" in resp.json()["detail"] and holder in resp.json()["detail"]
+    acc = app.store.get_account(binder)
+    assert acc["exit_ip"] == "" and acc["exit_ip_checked_at"] is None
+    assert acc["state"] == "imported" and acc["state_reason"] == ""
+    assert app.GEN_LOCK.locked() is False
+    assert binder not in app.ACCOUNT_POOL.busy_accounts
+
+    # warn: binding allowed, result carries warning, one ip_conflict_warn history entry
+    monkeypatch.setattr(app.CFG, "ip_guard", "warn")
+    resp = post(f"/admin/accounts/{binder}/leak-check")
+    assert resp.status_code == 200, resp.body
+    data = resp.json()
+    assert data["ok"] is True and data["bound_exit_ip"] is True
+    assert data["exit_ip_expected"] == "203.0.113.70" == data["exit_ip_observed"]
+    assert "ip_conflict" in data["warning"] and data["ip_conflict_with"] == [holder]
+    acc = app.store.get_account(binder)
+    assert acc["exit_ip"] == "203.0.113.70" and acc["exit_ip_checked_at"] == data["checked_at"]
+    warns = [h for h in acc["ip_history"] if h.get("event") == "ip_conflict_warn"]
+    assert len(warns) == 1 and warns[0]["conflict_with"] == [holder]
+
+    # different IP: normal bind, no warning, no history noise
+    monkeypatch.setattr(app.CFG, "ip_guard", "enforce")
+    other = _new_account(exit_ip="")
+    _fake_engine(monkeypatch, _leak_result(observed="203.0.113.71"))
+    data = post(f"/admin/accounts/{other}/leak-check").json()
+    assert data["ok"] is True and data["bound_exit_ip"] is True and "warning" not in data
+    acc = app.store.get_account(other)
+    assert acc["exit_ip"] == "203.0.113.71" and acc["ip_history"] == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

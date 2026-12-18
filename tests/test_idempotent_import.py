@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from v2_support import (app, clean_state, make_proxy, post, store_module)  # noqa: F401
+from v2_support import (app, clean_state, engine_module, make_proxy, post, store_module)  # noqa: F401
 
 VML_TTL = store_module.VML_TTL
 fingerprint_hash = store_module.fingerprint_hash
@@ -234,6 +234,58 @@ def test_replay_fingerprint_hash_variants():
     assert fingerprint_hash(None) == ""
     assert fingerprint_hash({"ua": " ", "os": "", "lang": "", "tz": "", "locale": ""}) == ""
     assert fingerprint_hash({"tz": "UTC"}) == hashlib.sha256(b"|||UTC|").hexdigest()[:16]
+
+
+def test_replay_conflict_409_leaves_runtime_caches_and_receipt_untouched():
+    created = _create(profile_id="prof-409")
+    aid = created["added"][0]["id"]
+    other = _create(profile_id="prof-other", exit_ip="198.51.100.20",
+                    proxy=make_proxy(port=18082), proxy_session_id="sid-other")
+    assert other["added"][0]["id"] != aid
+
+    receipt = {"identity": "fixture", "at": 1.0, "result": {"ok": True}}
+    app.engine._last_http_renew[aid] = 1234567890
+    app._PROXY_TEST_RECEIPTS[aid] = dict(receipt)
+    before = copy.deepcopy(app.store.get_account(aid))
+
+    # replay: changed proxy + exit_ip collides with the other account -> 409 before any side effect
+    resp = post("/admin/accounts", {
+        "label": "should-not-apply", "cookies": {"hatch_sess": "sess-x"},
+        "profile_id": "prof-409", "proxy": make_proxy(port=18099),
+        "exit_ip": "198.51.100.20",
+    })
+    assert resp.status_code == 409 and "ip_conflict" in resp.json()["detail"]
+    assert app.engine._last_http_renew.get(aid) == 1234567890
+    assert app._PROXY_TEST_RECEIPTS.get(aid) == receipt
+    assert app.store.get_account(aid) == before
+
+    # replay with unchanged proxy does not clear the proxy test receipt either
+    resp = post("/admin/accounts", {"cookies": {"hatch_sess": "sess-y"},
+                                    "profile_id": "prof-409", "proxy": make_proxy(port=18080)})
+    assert resp.status_code == 200, resp.body
+    assert app._PROXY_TEST_RECEIPTS.get(aid) == receipt
+    assert app.engine._last_http_renew.get(aid) == 1234567890
+
+    # a real proxy change still drops both caches
+    resp = post("/admin/accounts", {"cookies": {"hatch_sess": "sess-z"},
+                                    "profile_id": "prof-409", "proxy": make_proxy(port=18099)})
+    assert resp.status_code == 200, resp.body
+    assert aid not in app._PROXY_TEST_RECEIPTS
+    assert aid not in app.engine._last_http_renew
+
+
+def test_fingerprint_hash_prefers_timezone_over_tz():
+    fp = {"ua": "UA/1", "os": "Linux", "lang": "en-US", "tz": "UTC",
+          "timezone": "Asia/Tokyo", "locale": "en-US"}
+    expected = hashlib.sha256("UA/1|Linux|en-US|Asia/Tokyo|en-US".encode()).hexdigest()[:16]
+    assert fingerprint_hash(fp) == expected
+    # same precedence as engine.build_emulation_commands
+    cmds = engine_module.build_emulation_commands(fp)
+    assert ("Emulation.setTimezoneOverride", {"timezoneId": "Asia/Tokyo"}) in cmds
+    # fallback to tz when timezone is absent/blank; client payloads only send timezone
+    assert fingerprint_hash({"tz": "UTC"}) == hashlib.sha256(b"|||UTC|").hexdigest()[:16]
+    assert fingerprint_hash({"tz": "UTC", "timezone": "  "}) == fingerprint_hash({"tz": "UTC"})
+    assert fingerprint_hash({"timezone": "Asia/Tokyo"}) == hashlib.sha256(b"|||Asia/Tokyo|").hexdigest()[:16]
 
 
 if __name__ == "__main__":

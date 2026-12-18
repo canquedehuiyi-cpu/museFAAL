@@ -168,7 +168,8 @@ def fingerprint_hash(fp: dict | None) -> str:
     """sha256(规范化 ua|os|lang|tz|locale) 前 16 位十六进制；无指纹返回空串。"""
     if not isinstance(fp, dict):
         return ""
-    tz = fp.get("tz") or fp.get("timezone") or ""
+    # 与 engine.build_emulation_commands 的优先级保持一致：timezone 优先于 tz（先 strip 再取舍）。
+    tz = str(fp.get("timezone") or "").strip() or str(fp.get("tz") or "").strip()
     parts = [str(fp.get("ua") or "").strip(),
              str(fp.get("os") or "").strip(),
              str(fp.get("lang") or "").strip(),
@@ -340,7 +341,10 @@ class Store:
 
     def find_conflicts(self, exit_ip: str = "", proxy_session_id: str = "",
                        exclude_id: str | None = None) -> dict:
-        """冲突查询：返回与给定 exit_ip / proxy_session_id 相同的其他账号 ID 列表。"""
+        """冲突查询：返回与给定 exit_ip / proxy_session_id 相同的其他账号 ID 列表。
+
+        只统计启用账号（enabled 缺省视为启用）：被管理员禁用的账号不占用出口 IP 台账。
+        """
         ip = normalize_exit_ip(exit_ip)
         sid = (proxy_session_id or "").strip()
         out = {"exit_ip": [], "proxy_session_id": []}
@@ -349,6 +353,8 @@ class Store:
         with _LOCK:
             for a in self.accounts:
                 if exclude_id and a["id"] == exclude_id:
+                    continue
+                if not a.get("enabled", True):
                     continue
                 if ip and normalize_exit_ip(a.get("exit_ip")) == ip:
                     out["exit_ip"].append(a["id"])
@@ -368,11 +374,20 @@ class Store:
         return True
 
     def mark_state(self, aid: str, state: str, reason: str = "") -> dict | None:
-        """显式记录账号状态（如 proxy_error / ip_drift / disabled）。"""
+        """显式记录账号状态（如 proxy_error / ip_drift / disabled）。
+
+        state 必须是 VALID_STATES 之一，否则抛 ValueError。
+        disabled 是管理员意图：账号处于 disabled 时不会被 proxy_error 等运行态错误覆盖
+        （重新启用走 PATCH /admin/accounts/{id} 的 enabled=true 路径）。
+        """
+        if state not in VALID_STATES:
+            raise ValueError(f"invalid account state: {state!r} (allowed: {', '.join(VALID_STATES)})")
         with _LOCK:
             now_ts = int(time.time())
             for a in self.accounts:
                 if a["id"] == aid:
+                    if a.get("state") == "disabled" and state != "disabled":
+                        return a
                     a["state"] = state
                     a["state_reason"] = (reason or "")[:300]
                     a["state_at"] = now_ts
@@ -689,7 +704,8 @@ class Store:
 
         契约 v2 状态机：
           ok=True  → state=healthy（ip_drift 为真或 state=disabled 时保持不变），consecutive_failures=0
-          ok=False → state=expired，consecutive_failures+=1
+          ok=False → state=expired（state 为 disabled / ip_drift 时保留原 state，只记 note 与失败计数），
+                     consecutive_failures+=1
           ok=None  → 当前 state 不在 {expired, disabled, ip_drift, proxy_error} 时置 degraded，
                      consecutive_failures+=1；其余状态与 ok 原样保留
         """
@@ -711,9 +727,12 @@ class Store:
                                 a["state_at"] = now_ts
                             a["state_reason"] = ""
                     elif ok is False:
-                        a["state"] = "expired"
-                        a["state_reason"] = (note or "keepalive auth failed")[:300]
-                        a["state_at"] = now_ts
+                        # disabled（管理员禁用）与 ip_drift（出口漂移）不被认证失败覆盖成 expired；
+                        # ip_drift 保持后仍由 _exit_ip_check_sync 按 state=="ip_drift" 清 drift。
+                        if a.get("state") not in ("disabled", "ip_drift"):
+                            a["state"] = "expired"
+                            a["state_reason"] = (note or "keepalive auth failed")[:300]
+                            a["state_at"] = now_ts
                         a["consecutive_failures"] = int(a.get("consecutive_failures") or 0) + 1
                     else:
                         cur = a.get("state") or ("healthy" if a.get("ok") is True else "imported")

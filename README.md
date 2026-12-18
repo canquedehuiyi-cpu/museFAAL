@@ -428,6 +428,8 @@ POST /admin/accounts/{account_id}/leak-check
 
 出口泄漏自检：在账号的隔离代理上下文里实测出口 IP 并做页内 WebRTC host 候选探测（结束后必定关闭该隔离上下文；受 `GEN_LOCK` 与账号租约保护，忙碌 `409`）。无代理账号直接 `400`（detail 含 `proxy_required`，不发起任何请求）。响应 `{ok, id, exit_ip_expected, exit_ip_observed, webrtc_candidates, webrtc_host_candidates, checked_at}`；出口 IP 不一致、未解析到出口 IP 或出现 WebRTC host 候选时 `ok=false` 并把原因写入 `state_reason`；任何引擎异常都收敛为结构化 `ok=false`（不返回 500）。
 
+> **运维提示（F7）**：`leak-check` 全程持有 `GEN_LOCK` 与账号租约，最坏约 50 秒以上，期间其他生成请求会排队等待；它属于低频管理操作，建议在低峰时段执行（当前版本不改变该锁结构）。
+
 **指纹模拟**：`fingerprint` 非空的账号在创建隔离浏览器上下文后会经 CDP 下发 `Emulation.setUserAgentOverride` / `Emulation.setTimezoneOverride` / `Emulation.setLocaleOverride` / `Emulation.setDeviceMetricsOverride`（空字段跳过；视口夹到 320–4096 × 240–4096，默认 1440×900；单条命令失败仅告警并继续）。浏览器启动参数追加 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `--disable-quic`，降低 WebRTC/QUIC 绕过代理暴露真实 IP 的风险。
 
 **`POST /admin/accounts/{account_id}/relogin` 语义**：路由保留不变，但它只做**登录态复检**（经账号代理核对会话是否仍有效并同步状态），**不会重新登录**账号；失效账号需要重新走导入流程。

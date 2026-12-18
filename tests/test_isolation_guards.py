@@ -10,7 +10,8 @@ import types
 
 import pytest
 
-from v2_support import (HOME, app, clean_state, engine_module, get, make_proxy, patch, post)
+from v2_support import (HOME, app, clean_state, delete, engine_module, get, make_proxy,
+                        patch, post)
 
 
 @pytest.fixture(autouse=True)
@@ -246,6 +247,37 @@ def test_ip_guard_enforce_warn_off_and_self_exclusion(monkeypatch):
     assert "ip_conflict" not in body["warning"]
     aid5 = body["added"][0]["id"]
     assert app.store.get_account(aid5)["ip_history"] == []
+
+
+def test_ip_guard_conflicts_ignore_disabled_accounts(monkeypatch):
+    enabled = post("/admin/accounts", {"cookies": {"hatch_sess": "s1"}, "exit_ip": "203.0.113.50",
+                                       "proxy_session_id": "sid-on"}).json()["added"][0]["id"]
+    disabled = post("/admin/accounts", {"cookies": {"hatch_sess": "s2"}, "exit_ip": "203.0.113.51",
+                                        "proxy_session_id": "sid-off"}).json()["added"][0]["id"]
+    resp = patch(f"/admin/accounts/{disabled}", {"enabled": False})
+    assert resp.status_code == 200 and resp.json()["state"] == "disabled"
+
+    # a disabled account no longer occupies the ledger: same exit_ip / proxy_session_id imports fine
+    ok = post("/admin/accounts", {"cookies": {"hatch_sess": "s3"}, "exit_ip": "203.0.113.51",
+                                  "proxy_session_id": "sid-off"})
+    assert ok.status_code == 200, ok.body
+    assert ok.json()["isolation"]["ip_conflict_with"] is None
+    ok_id = ok.json()["added"][0]["id"]
+
+    # enabled accounts still conflict in enforce mode
+    for extra in ({"exit_ip": "203.0.113.50"}, {"proxy_session_id": "sid-on"}):
+        conflict = post("/admin/accounts", {"cookies": {"hatch_sess": "s4"}, **extra})
+        assert conflict.status_code == 409
+        assert "ip_conflict" in conflict.json()["detail"]
+
+    # re-enabling the account puts it back on the ledger
+    assert delete(f"/admin/accounts/{ok_id}").status_code == 200
+    assert patch(f"/admin/accounts/{disabled}", {"enabled": True}).status_code == 200
+    again = post("/admin/accounts", {"cookies": {"hatch_sess": "s5"}, "exit_ip": "203.0.113.51",
+                                     "proxy_session_id": "sid-off"})
+    assert again.status_code == 409 and "ip_conflict" in again.json()["detail"]
+    assert disabled in again.json()["detail"]
+    assert enabled
 
 
 if __name__ == "__main__":

@@ -273,5 +273,47 @@ def test_fetch_exit_ip_defaults_to_cfg_exit_ip_urls(fake_probe, monkeypatch):
     assert fake_probe.calls[0]["url"] == "https://probe-a.example/ip"
 
 
+def test_proxy_check_first_bind_respects_ip_guard(monkeypatch):
+    # A already holds 203.0.113.60; B has an empty ledger and observes the same exit IP
+    holder = _make(exit_ip="203.0.113.60", proxy_session_id="sid-holder")
+    binder = _make(exit_ip="")
+    monkeypatch.setattr(app, "_fetch_exit_ip", lambda proxy=None, urls=None: ("203.0.113.60", ""))
+
+    # enforce: 409 ip_conflict, nothing written (exit_ip / state / history untouched), lease released
+    before = copy.deepcopy(app.store.get_account(binder))
+    resp = post(f"/admin/accounts/{binder}/proxy/check")
+    assert resp.status_code == 409
+    assert "ip_conflict" in resp.json()["detail"] and holder in resp.json()["detail"]
+    after = app.store.get_account(binder)
+    assert after["exit_ip"] == "" and after["state"] == before["state"] == "imported"
+    assert after["exit_ip_checked_at"] is None and after["ip_history"] == []
+    assert binder not in app.ACCOUNT_POOL.busy_accounts
+
+    # warn: bind allowed, result carries warning, exactly one ip_conflict_warn history entry
+    monkeypatch.setattr(app.CFG, "ip_guard", "warn")
+    resp = post(f"/admin/accounts/{binder}/proxy/check")
+    assert resp.status_code == 200, resp.body
+    data = resp.json()
+    assert data["ok"] is True and data["matched"] is True and data["bound_exit_ip"] is True
+    assert "ip_conflict" in data["warning"] and data["ip_conflict_with"] == [holder]
+    after = app.store.get_account(binder)
+    assert after["exit_ip"] == "203.0.113.60" and after["ip_drift"] is False
+    warns = [h for h in after["ip_history"] if h.get("event") == "ip_conflict_warn"]
+    assert len(warns) == 1
+    assert warns[0]["conflict_with"] == [holder] and warns[0]["exit_ip"] == "203.0.113.60"
+    assert len(after["ip_history"]) == 2  # matched entry + 1 warn entry
+
+    # different IP: normal bind, no warning
+    monkeypatch.setattr(app.CFG, "ip_guard", "enforce")
+    fresh = _make(exit_ip="")
+    monkeypatch.setattr(app, "_fetch_exit_ip", lambda proxy=None, urls=None: ("203.0.113.61", ""))
+    resp = post(f"/admin/accounts/{fresh}/proxy/check")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True and data["bound_exit_ip"] is True and "warning" not in data
+    assert app.store.get_account(fresh)["exit_ip"] == "203.0.113.61"
+    assert app.store.get_account(fresh)["ip_history"][-1]["matched"] is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

@@ -77,6 +77,7 @@ def reset_keepalive_globals():
     # own asyncio.run loop, so hand out fresh ones per test.
     app.KEEPALIVE_WAKE = asyncio.Event()
     app.KEEPALIVE_LOCK = asyncio.Lock()
+    app.KEEPALIVE_LOOP = None
     app.KEEPALIVE_STATE.update(running=False, last_run=None, last_result=None, next_run=None,
                                ip_check_last_run=None)
     app.KEEPALIVE_STATE.pop("ip_check_last_result", None)

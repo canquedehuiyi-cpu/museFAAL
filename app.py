@@ -758,7 +758,7 @@ class AccountRequest(BaseModel):
     profile_id: str = ""
     registered_at: int | None = None
     own_invite_code: str = ""
-    invite_max_count: int | None = None
+    invite_max_count: int | None = Field(default=None, ge=0, le=1000)
     exit_ip: str = ""
     proxy_country: str = ""
     proxy_session_id: str = ""
@@ -2679,11 +2679,12 @@ def _apply_ip_guard(exit_ip: str, proxy_session_id: str,
 def _wake_keepalive():
     """POST /admin/accounts 成功后立刻唤醒保活循环（无运行中事件循环时安全 no-op）。
 
-    POST 路由在线程池里执行，所以优先用 loop.call_soon_threadsafe 唤醒等待中的 _keepalive_loop。
+    POST 路由在线程池里执行，所以优先用模块级记录的 KEEPALIVE_LOOP + call_soon_threadsafe 唤醒
+    等待中的 _keepalive_loop；循环未启动/已关闭时回退为直接 set()。
     """
     try:
-        loop = getattr(KEEPALIVE_WAKE, "_loop", None)
-        if loop is not None and loop.is_running():
+        loop = KEEPALIVE_LOOP
+        if loop is not None and not loop.is_closed() and loop.is_running():
             loop.call_soon_threadsafe(KEEPALIVE_WAKE.set)
         else:
             KEEPALIVE_WAKE.set()
@@ -2759,6 +2760,10 @@ def add_account(req: AccountRequest, _=Depends(auth)):
 
     if existing is not None:
         aid = existing["id"]
+        # 可能 409 的校验（IP_GUARD）先做：通过之前不改任何运行态缓存或账号记录。
+        conflict_ids, guard_warnings = _apply_ip_guard(
+            extras["exit_ip"], extras["proxy_session_id"], exclude_id=aid)
+        warnings.extend(guard_warnings)
         updates: dict = {"cookies": cookies, "cookies_exp": dict(req.expires or {}),
                          "expiry_anchor": now}
         if req.label:
@@ -2771,12 +2776,9 @@ def add_account(req: AccountRequest, _=Depends(auth)):
                 # use_count/ok/state 等运行态按契约保留（若新代理不通，下一轮保活会经新代理复核并置 proxy_error）。
                 updates.update(proxy_bound_at=now, proxy_status={})
                 engine._last_http_renew.pop(aid, None)
-        _PROXY_TEST_RECEIPTS.pop(aid, None)
+                _PROXY_TEST_RECEIPTS.pop(aid, None)
         if extras["proxy_session_id"] and extras["proxy_session_id"] != (existing.get("proxy_session_id") or ""):
             updates["proxy_bound_at"] = now
-        conflict_ids, guard_warnings = _apply_ip_guard(
-            extras["exit_ip"], extras["proxy_session_id"], exclude_id=aid)
-        warnings.extend(guard_warnings)
         if extras["fingerprint"] is not None:
             updates["fingerprint"] = extras["fingerprint"]
             updates["fingerprint_hash"] = fingerprint_hash(extras["fingerprint"])
@@ -2970,6 +2972,8 @@ def _exit_ip_check_sync(aid: str) -> dict:
         state = old_state
         ip_drift = bool(acc.get("ip_drift"))
         reason = acc.get("state_reason") or ""
+        guard_warnings: list[str] = []
+        conflict_ids: list[str] = []
         if not matched:
             ip_drift = True
             if state not in ("ip_drift", "disabled"):
@@ -2978,6 +2982,14 @@ def _exit_ip_check_sync(aid: str) -> dict:
             reason = f"出口 IP 漂移：期望 {expected}，实测 {observed}"
         else:
             if not expected:
+                # 首次绑定 observed 也要过 IP_GUARD，不能绕过撞车检查：
+                # enforce 抛 409（此时尚未写库，state/exit_ip 均不变）；warn 放行绑定并留痕。
+                conflict_ids, guard_warnings = _apply_ip_guard(observed, "", exclude_id=aid)
+                if conflict_ids:
+                    history.append({"at": now, "event": "ip_conflict_warn",
+                                    "exit_ip": observed, "proxy_session_id": None,
+                                    "conflict_with": list(conflict_ids)})
+                    updates["ip_history"] = history[-20:]
                 updates["exit_ip"] = observed
             if ip_drift or state == "ip_drift":
                 ip_drift = False
@@ -2991,10 +3003,14 @@ def _exit_ip_check_sync(aid: str) -> dict:
         if reason != (acc.get("state_reason") or ""):
             updates["state_reason"] = reason
         updated = store.update_account(aid, **updates) or acc
-        return {"ok": bool(matched), "id": aid, "label": label,
-                "expected_exit_ip": expected or None, "observed_exit_ip": observed,
-                "matched": bool(matched), "checked_at": now, "bound_exit_ip": not expected,
-                "state": updated.get("state"), "ip_drift": bool(updated.get("ip_drift"))}
+        out = {"ok": bool(matched), "id": aid, "label": label,
+               "expected_exit_ip": expected or None, "observed_exit_ip": observed,
+               "matched": bool(matched), "checked_at": now, "bound_exit_ip": not expected,
+               "state": updated.get("state"), "ip_drift": bool(updated.get("ip_drift"))}
+        if guard_warnings:
+            out["warning"] = "；".join(guard_warnings)
+            out["ip_conflict_with"] = list(conflict_ids)
+        return out
 
 
 def _leak_check_sync(aid: str) -> dict:
@@ -3057,11 +3073,22 @@ def _leak_check_sync(aid: str) -> dict:
                     result["error"] = reason
                 else:
                     updates = {"exit_ip_checked_at": now}
+                    guard_warnings: list[str] = []
+                    conflict_ids: list[str] = []
                     if not acc.get("exit_ip"):
+                        # 首次绑定 observed 前过 IP_GUARD：enforce 抛 409（不写 exit_ip），
+                        # warn 放行绑定并在结果里带 warning、写一条 ip_conflict_warn 留痕。
+                        conflict_ids, guard_warnings = _apply_ip_guard(observed, "", exclude_id=aid)
                         updates["exit_ip"] = observed
                     if str(acc.get("state_reason") or "").startswith("leak-check"):
                         updates["state_reason"] = ""
                     store.update_account(aid, **updates)
+                    if conflict_ids:
+                        store.append_ip_history(aid, {
+                            "at": now, "event": "ip_conflict_warn", "exit_ip": observed,
+                            "proxy_session_id": None, "conflict_with": list(conflict_ids)})
+                        result["warning"] = "；".join(guard_warnings)
+                        result["ip_conflict_with"] = list(conflict_ids)
                     result["ok"] = True
                 return result
     except HTTPException:
@@ -3554,6 +3581,9 @@ def admin_page():
 KEEPALIVE_LOCK = asyncio.Lock()
 # 导入 / 重新保存账号后立即唤醒保活循环，不必等满一个 keepalive_interval。
 KEEPALIVE_WAKE = asyncio.Event()
+# 运行 _keepalive_loop 的事件循环引用（_startup / _keepalive_loop 首次运行时记录）；
+# 线程池里的 POST 路由经它 call_soon_threadsafe 唤醒 KEEPALIVE_WAKE，不依赖 Event 私有属性。
+KEEPALIVE_LOOP = None
 KEEPALIVE_STATE = {
     "running": False,
     "last_run": None,
@@ -3679,8 +3709,9 @@ async def run_keepalive_all(force: bool = False) -> dict:
 
                 fails = int(a.get("consecutive_failures") or 0)
                 if not force and fails > 0:
-                    # 从未成功保活过的账号用 checked_at 作为上次尝试时间，否则用 last_keepalive。
-                    last_attempt = last_ka or int(a.get("checked_at") or 0)
+                    # 上次尝试时间取 last_keepalive 与 checked_at 的较大值：只成功过（last_keepalive 很旧）
+                    # 之后持续失败的账号，checked_at 随每次探测刷新，否则退避永远不会生效。
+                    last_attempt = max(int(last_ka or 0), int(a.get("checked_at") or 0))
                     backoff = min(interval * (2 ** min(fails - 1, 2)), 3600)
                     if last_attempt and (now - last_attempt) < backoff:
                         skipped.append({"id": aid, "label": label,
@@ -3823,6 +3854,8 @@ async def _keepalive_loop():
     - 用 KEEPALIVE_WAKE（asyncio.Event）替代纯 sleep：导入 / 保存账号后立即唤醒提前跑一轮；
     - 按 MUSE2API_IP_CHECK_INTERVAL 顺带执行出口 IP 自动巡检（0 表示关闭）。
     """
+    global KEEPALIVE_LOOP
+    KEEPALIVE_LOOP = asyncio.get_running_loop()
     interval = max(30, int(getattr(CFG, "keepalive_interval", 900) or 900))
     ip_interval = int(getattr(CFG, "ip_check_interval", 0) or 0)
     log.info("【自动保活守护进程】已启动，检测周期: %s 秒，出口 IP 巡检周期: %s 秒（已启用 One-Tap 30d/90d 自动免密续签）",
@@ -3863,8 +3896,9 @@ async def _keepalive_loop():
         except Exception as e:  # noqa: BLE001
             log.error("【自动保活守护进程】出口 IP 巡检异常: %s", e)
         try:
-            await asyncio.wait_for(KEEPALIVE_WAKE.wait(), timeout=interval)
+            # 先 clear 再 wait：等待期间（或返回后）到来的 set 不会被随后的 clear 清掉，不丢唤醒。
             KEEPALIVE_WAKE.clear()
+            await asyncio.wait_for(KEEPALIVE_WAKE.wait(), timeout=interval)
         except asyncio.TimeoutError:
             pass
 
@@ -4177,6 +4211,8 @@ async def _startup():
              bool(getattr(CFG, "public_mode", False)))
     if getattr(CFG, "public_mode", False) and not os.environ.get("MUSE2API_HOST", "").strip():
         log.warning("【启动告警】MUSE2API_PUBLIC_MODE=1 但未显式设置 MUSE2API_HOST=127.0.0.1（默认 0.0.0.0 会监听全部网卡）")
+    global KEEPALIVE_LOOP
+    KEEPALIVE_LOOP = asyncio.get_running_loop()
     asyncio.create_task(_keepalive_loop())
 
 
