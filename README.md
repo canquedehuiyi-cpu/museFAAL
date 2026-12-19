@@ -17,10 +17,10 @@
 | 分支 | 说明 |
 |---|---|
 | `main` | 项目快照（`muse2api/` + `register/` + 方案文档），不保留两边完整 git 历史 |
-| `muse2api` | 服务端完整工作树与提交历史：基线 `3db24a1` → `5133832` → `d529299` → `6da9f89` |
-| `register` | 注册端完整工作树与提交历史：基线 `5bd2875` → `feacf9a` → `16f357b` |
+| `muse2api` | 服务端完整工作树与提交历史：基线 `3db24a1` → `5133832` → `d529299` → `6da9f89`（根目录即 `muse2api/` 内容） |
+| `register` | 注册端工作树快照（根目录即注册端内容，由 `main` 的 `register/` 目录生成，单提交）；上游 `googlelength025/Muse-Auto-Register` 当前不可访问，本地提交历史 `5bd2875 → feacf9a → 16f357b` 未能迁移 |
 
-上游基线：`czg86389-hub/muse2api` @ `3db24a1`、`googlelength025/Muse-Auto-Register` @ `5bd2875`。本地源仓库为浅克隆，上传的历史止于其浅边界。
+上游基线：`czg86389-hub/muse2api` @ `3db24a1`。服务端历史来自上游浅克隆，已补全后推送；注册端上游仓库当前不可访问，仅保留 `16f357b` 时点快照。
 
 ## 快速入口
 
