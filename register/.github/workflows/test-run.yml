@@ -1,0 +1,96 @@
+name: Test muse register
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Probe environment
+        shell: bash
+        run: |
+          echo "=== runner ip info ==="
+          curl -s https://ipinfo.io || true
+          echo
+          echo "=== muse.ai reachable ==="
+          curl -s -o /dev/null -w "home:%{http_code}\n" https://muse.ai/ || true
+          curl -s -o /dev/null -w "restart:%{http_code}\n" \
+            -X POST https://muse.ai/api/auth/native/restart \
+            -H "accept: */*" -H "content-type: application/json" \
+            -H "origin: https://muse.ai" -H "referer: https://muse.ai/" \
+            -d '{"resume":false}' || true
+          echo "=== chat-tempmail reachable ==="
+          curl -s -o /dev/null -w "tempmail:%{http_code}\n" https://chat-tempmail.com/ || true
+          echo "=== cdk.veilimage.com reachable (no email claimed) ==="
+          curl -s -o /dev/null -w "cdk_docs:%{http_code}\n" https://cdk.veilimage.com/api-docs || true
+          curl -s -o /dev/null -w "cdk_open_claim_no_key:%{http_code}\n" \
+            -X POST "https://cdk.veilimage.com/api/v1/open/claim?format=json" \
+            -H "Content-Type: application/json" \
+            -d '{"quantity":1,"category":"mixed"}' || true
+
+      - name: CDK smoke test (no email claimed)
+        shell: bash
+        run: python smoke_test.py --skip-muse
+
+      - name: MuseClient smoke (no email sent)
+        shell: bash
+        run: |
+          python - <<'PY'
+          from musepy.client import MuseClient, MuseError
+          c = MuseClient(impersonate="chrome131", lang="ja")
+          try:
+              r = c.open_home()
+              print("open_home:", r.status_code, "len:", len(r.text))
+              csrf = c.restart()
+              print("restart ok, csrf_len:", len(csrf))
+              print("RESULT: protocol reachable")
+          except MuseError as e:
+              print("MuseError:", e)
+          except Exception as e:
+              print("ERR:", type(e).__name__, e)
+          finally:
+              c.close()
+          PY
+
+      - name: Run full register (needs CDK_IDENTITY_KEY or TEMPMAIL_API_KEY secret)
+        env:
+          CDK_IDENTITY_KEY: ${{ secrets.CDK_IDENTITY_KEY }}
+          CDK_CATEGORY: ${{ secrets.CDK_CATEGORY }}
+          TEMPMAIL_API_KEY: ${{ secrets.TEMPMAIL_API_KEY }}
+          PROXY: ${{ secrets.PROXY }}
+        shell: bash
+        run: |
+          if [ -z "${CDK_IDENTITY_KEY:-}" ] && [ -z "${TEMPMAIL_API_KEY:-}" ]; then
+            echo "Neither CDK_IDENTITY_KEY nor TEMPMAIL_API_KEY secret set, skip full register."
+            exit 0
+          fi
+          python - <<'PY'
+          import json, os
+          cfg = json.load(open("config.example.json", encoding="utf-8"))
+          if os.environ.get("CDK_IDENTITY_KEY"):
+              cfg["cdk_identity_key"] = os.environ["CDK_IDENTITY_KEY"]
+              if os.environ.get("CDK_CATEGORY"):
+                  cfg["cdk_category"] = os.environ["CDK_CATEGORY"]
+          if os.environ.get("TEMPMAIL_API_KEY"):
+              cfg["tempmail_api_key"] = os.environ["TEMPMAIL_API_KEY"]
+          cfg["proxy"] = os.environ.get("PROXY", "")
+          cfg["keep_mailbox"] = True
+          json.dump(cfg, open("config.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          PY
+          python example_register.py

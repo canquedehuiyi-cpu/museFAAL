@@ -1,0 +1,201 @@
+name: Windows LuckMail register test
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_register:
+        description: "Run full muse.ai registration with LuckMail email"
+        type: boolean
+        default: true
+      email_provider:
+        description: "LuckMail mode: luckmail_outlook (private Outlook via Graph) / luckmail_order / luckmail_purchase"
+        type: choice
+        default: luckmail_outlook
+        options:
+          - luckmail_outlook
+          - luckmail_order
+          - luckmail_purchase
+      use_proxy:
+        description: "Use proxy from repo secret PROXY"
+        type: boolean
+        default: false
+      luckmail_project_code:
+        description: "LuckMail project code (default twitter; the muse project does not exist on LuckMail)"
+        type: string
+        default: twitter
+      luckmail_email_type:
+        description: "LuckMail email type: ms_graph / ms_imap / microsoft"
+        type: string
+        default: ms_graph
+      luckmail_domain:
+        description: "LuckMail domain filter, e.g. outlook.com or hotmail.com"
+        type: string
+        default: ""
+      luckmail_specified_email:
+        description: "LuckMail private Outlook address (optional, e.g. name@outlook.com)"
+        type: string
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/win-luckmail-register-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  win-luckmail:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Probe environment
+        shell: pwsh
+        run: |
+          Write-Host "=== runner info ==="
+          try { (Invoke-WebRequest -UseBasicParsing https://ipinfo.io/json -TimeoutSec 15).Content } catch { Write-Host "ipinfo failed: $_" }
+          Write-Host "=== muse.ai reachable ==="
+          try { (Invoke-WebRequest -UseBasicParsing https://muse.ai/ -TimeoutSec 15).StatusCode } catch { Write-Host "muse home failed: $_" }
+          try {
+            $r = Invoke-WebRequest -UseBasicParsing -Method Post https://muse.ai/api/auth/native/restart `
+              -ContentType 'application/json' -Headers @{ origin = 'https://muse.ai'; referer = 'https://muse.ai/' } `
+              -Body '{"resume":false}' -TimeoutSec 15
+            Write-Host "restart status: $($r.StatusCode)"
+          } catch { Write-Host "restart failed: $_" }
+
+      - name: Smoke test (no email claimed)
+        shell: pwsh
+        run: python smoke_test.py --skip-muse
+
+      - name: LuckMail balance / project probe
+        shell: pwsh
+        env:
+          LUCKMAIL_API_KEY: ${{ secrets.LUCKMAIL_API_KEY }}
+          LUCKMAIL_API_SECRET: ${{ secrets.LUCKMAIL_API_SECRET }}
+          LUCKMAIL_PROJECT_CODE: ${{ inputs.luckmail_project_code }}
+        run: |
+          @'
+          import os, sys
+          from musepy import luckmail
+          key = os.environ.get("LUCKMAIL_API_KEY", "")
+          sec = os.environ.get("LUCKMAIL_API_SECRET", "")
+          if not key:
+              print("LUCKMAIL_API_KEY secret is empty"); sys.exit(1)
+          c = luckmail.LuckMail(key, sec)
+          try:
+              print("balance =", c.get_balance())
+              projs = c.get_projects()
+              print("projects =", [(p.get("code"), p.get("name")) for p in projs])
+              try:
+                  print("muse project =", c.resolve_project(os.environ.get("LUCKMAIL_PROJECT_CODE") or "twitter"))
+              except Exception as e:
+                  print("muse project error:", e)
+          finally:
+              c.close()
+          '@ | Set-Content -Encoding UTF8 luckmail_probe.py
+          python luckmail_probe.py
+
+      - name: MuseClient smoke (no email sent)
+        shell: pwsh
+        run: |
+          @'
+          from musepy.client import MuseClient, MuseError
+          c = MuseClient(impersonate="chrome131", lang="ja")
+          try:
+              r = c.open_home()
+              print("open_home:", r.status_code, "len:", len(r.text))
+              csrf = c.restart()
+              print("restart ok, csrf_len:", len(csrf))
+              print("RESULT: protocol reachable")
+          except MuseError as e:
+              print("MuseError:", e)
+          except Exception as e:
+              print("ERR:", type(e).__name__, e)
+          finally:
+              c.close()
+          '@ | Set-Content -Encoding UTF8 muse_probe.py
+          python muse_probe.py
+
+      - name: Run full register (LuckMail email + protocol driver)
+        shell: pwsh
+        env:
+          LUCKMAIL_API_KEY: ${{ secrets.LUCKMAIL_API_KEY }}
+          LUCKMAIL_API_SECRET: ${{ secrets.LUCKMAIL_API_SECRET }}
+          LUCKMAIL_PROJECT_CODE: ${{ inputs.luckmail_project_code }}
+          LUCKMAIL_EMAIL_TYPE: ${{ inputs.luckmail_email_type }}
+          LUCKMAIL_DOMAIN: ${{ inputs.luckmail_domain }}
+          LUCKMAIL_SPECIFIED_EMAIL: ${{ inputs.luckmail_specified_email }}
+          EMAIL_PROVIDER: ${{ inputs.email_provider }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          PROXY: ${{ inputs.use_proxy && secrets.PROXY || '' }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ('${{ inputs.run_register }}' -eq 'false') {
+            Write-Host "run_register=false; skip registration"
+            exit 0
+          }
+          if (-not $env:LUCKMAIL_API_KEY) {
+            Write-Host "LUCKMAIL_API_KEY secret is empty; skip full register"
+            exit 1
+          }
+          @'
+          import json, os
+          cfg = json.load(open("config.example.json", encoding="utf-8"))
+          cfg["registration_driver"] = "protocol"
+          cfg["email_provider"] = os.environ.get("EMAIL_PROVIDER") or "luckmail_outlook"
+          if cfg["email_provider"] == "luckmail_purchase":
+              cfg["luckmail_mode"] = "purchase"
+          elif cfg["email_provider"] == "luckmail_order":
+              cfg["luckmail_mode"] = "order"
+          cfg["luckmail_api_key"] = os.environ.get("LUCKMAIL_API_KEY", "")
+          cfg["luckmail_api_secret"] = os.environ.get("LUCKMAIL_API_SECRET", "")
+          cfg["luckmail_project_code"] = os.environ.get("LUCKMAIL_PROJECT_CODE") or "twitter"
+          cfg["luckmail_email_type"] = os.environ.get("LUCKMAIL_EMAIL_TYPE") or "ms_graph"
+          cfg["luckmail_domain"] = os.environ.get("LUCKMAIL_DOMAIN", "")
+          cfg["luckmail_specified_email"] = os.environ.get("LUCKMAIL_SPECIFIED_EMAIL", "")
+          cfg["neon_database_url"] = os.environ.get("NEON_DATABASE_URL", "")
+          cfg["proxy"] = os.environ.get("PROXY", "")
+          cfg["enable_2fa"] = True
+          cfg["keep_mailbox"] = True
+          cfg["otp_timeout"] = 240
+          json.dump(cfg, open("config.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          '@ | Set-Content -Encoding UTF8 make_config.py
+          python make_config.py
+          python example_register.py
+          $code = $LASTEXITCODE
+          Write-Host "registration exit code = $code"
+          Write-Host "=== profiles saved in SQLite ==="
+          if (Test-Path 'data/profiles.sqlite3') {
+            python -m musepy.profiles --db data/profiles.sqlite3 list
+          }
+          exit $code
+
+      - name: Upload logs and results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-luckmail-result
+          path: |
+            data/profiles.sqlite3
+            data/registered_accounts.txt
+            luckmail_probe.py
+            muse_probe.py
+          if-no-files-found: ignore
+          retention-days: 7

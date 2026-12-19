@@ -1,0 +1,289 @@
+name: Windows Roxy register test
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_register:
+        description: "Run full muse.ai registration (needs repo secret TEMPMAIL_LOL_API_KEY)"
+        type: boolean
+        default: true
+      use_proxy:
+        description: "Use proxy from repo secret PROXY"
+        type: boolean
+        default: false
+      email_provider:
+        description: "Email provider (auto uses key if set, else catchmail)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - catchmail
+          - throwawaymail
+          - luckmail_order
+          - luckmail_purchase
+          - luckmail_outlook
+      luckmail_project_code:
+        description: "LuckMail project code (default muse)"
+        type: string
+        default: muse
+      luckmail_email_type:
+        description: "LuckMail email type: ms_graph / ms_imap / microsoft"
+        type: string
+        default: ms_graph
+      luckmail_domain:
+        description: "LuckMail domain filter, e.g. outlook.com or hotmail.com"
+        type: string
+        default: ""
+      luckmail_specified_email:
+        description: "LuckMail Mode A: use my own imported email (e.g. my@outlook.com)"
+        type: string
+        default: ""
+      twofa_test_email:
+        description: "Optional: skip registration and only test 2FA capture for this existing email (needs secret TWOFA_TEST_PASSWORD)"
+        type: string
+        default: ""
+      batch_count:
+        description: "Number of accounts to register in this run"
+        type: string
+        default: "1"
+      batch_workers:
+        description: "Thread pool workers / concurrent Roxy windows"
+        type: string
+        default: "1"
+      batch_max_per_ip:
+        description: "Max successful accounts per proxy line (0 = use default 6)"
+        type: string
+        default: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  win-roxy:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python deps
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # 项目（roxy-unlimited-windows）支持版本：RoxyBrowser 4.0.5 + RoxyChrome 152
+      - name: Install RoxyBrowser 4.0.5 (x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://sgp1.vultrobjects.com/roxybrowseross/public/package/app/Windows/64/4.0.5/RoxyBrowser_x64_4.0.5.exe'
+          $sha = '4AB954ACDFC9571B7A789931A45980424881C748887BDA56DAA9C7E18D2CC99D'
+          $exe = Join-Path $env:RUNNER_TEMP 'RoxyBrowser_x64_4.0.5.exe'
+          Write-Host "Downloading RoxyBrowser 4.0.5 ..."
+          curl.exe -L --retry 3 --fail -o $exe $url
+          $actual = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($actual -ne $sha) { throw "sha256 mismatch: $actual" }
+          Write-Host "sha256 ok"
+          Start-Process -FilePath $exe -ArgumentList '/S','/currentuser' -Wait
+          $install = Join-Path $env:LOCALAPPDATA 'Programs\RoxyBrowser'
+          for ($i = 0; $i -lt 30; $i++) {
+            if (Test-Path (Join-Path $install 'RoxyBrowser.exe')) { break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not (Test-Path (Join-Path $install 'RoxyBrowser.exe'))) { throw "RoxyBrowser install not found at $install" }
+          Get-ChildItem $install | Select-Object -First 12 Name
+          Test-Path (Join-Path $install 'resources\app.asar.unpacked\resources\automation-control-extension')
+
+      - name: Download RoxyChrome 152 core
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $body = '{"os":"win32","osVersion":"10","cpu":"intel","osBit":"64","coreType":"Chrome","coreVersions":["152"]}'
+          $resp = Invoke-RestMethod -Uri 'https://us.gate.roxybrowser.net/get_core_download_urls' -Method Post -ContentType 'application/json' -Body $body
+          $dl = $resp.data.rows | Where-Object { $_.coreVersion -eq '152' } | Select-Object -First 1 -ExpandProperty downloadUrl
+          if (-not $dl) { throw "no core 152 download url: $($resp | ConvertTo-Json -Depth 6)" }
+          $zip = Join-Path $env:RUNNER_TEMP 'RoxyChrome_152.zip'
+          Write-Host "Downloading RoxyChrome 152 core ..."
+          curl.exe -L --retry 3 --fail -o $zip $dl
+          $bin = Join-Path $env:APPDATA 'RoxyBrowser\chrome-bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $bin -Force
+          $core = Join-Path $bin '152\RoxyChrome.exe'
+          $driver = Join-Path $bin '152\chromedriver.exe'
+          if (-not (Test-Path $core)) { throw "RoxyChrome.exe not found: $core" }
+          if (-not (Test-Path $driver)) { throw "chromedriver.exe not found: $driver" }
+          Get-ChildItem (Join-Path $bin '152') | Select-Object Name, Length
+
+      - name: Checkout roxy-unlimited-windows (local Roxy API)
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/yqarmy1/roxy-unlimited-windows.git roxy-unlimited-windows
+
+      - name: Roxy local API + protocol probe + registration
+        shell: pwsh
+        env:
+          TEMPMAIL_LOL_API_KEY: ${{ secrets.TEMPMAIL_LOL_API_KEY }}
+          TEMPMAIL_API_KEY: ${{ secrets.TEMPMAIL_API_KEY }}
+          CDK_IDENTITY_KEY: ${{ secrets.CDK_IDENTITY_KEY }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          LUCKMAIL_API_KEY: ${{ secrets.LUCKMAIL_API_KEY }}
+          LUCKMAIL_API_SECRET: ${{ secrets.LUCKMAIL_API_SECRET }}
+          EMAIL_PROVIDER: ${{ inputs.email_provider }}
+          LUCKMAIL_PROJECT_CODE: ${{ inputs.luckmail_project_code }}
+          LUCKMAIL_EMAIL_TYPE: ${{ inputs.luckmail_email_type }}
+          LUCKMAIL_DOMAIN: ${{ inputs.luckmail_domain }}
+          LUCKMAIL_SPECIFIED_EMAIL: ${{ inputs.luckmail_specified_email }}
+          TWOFA_TEST_EMAIL: ${{ inputs.twofa_test_email }}
+          TWOFA_TEST_PASSWORD: ${{ secrets.TWOFA_TEST_PASSWORD }}
+          PROXY: ${{ inputs.use_proxy && secrets.PROXY || '' }}
+          PROXY_POOL: ${{ inputs.use_proxy && secrets.PROXY_POOL || '' }}
+          PROBE_PROXY: ${{ inputs.use_proxy && secrets.PROXY || '' }}
+          BATCH_COUNT: ${{ inputs.batch_count }}
+          BATCH_WORKERS: ${{ inputs.batch_workers }}
+          BATCH_MAX_PER_IP: ${{ inputs.batch_max_per_ip }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # 全新机器没有官方档案，先放一个最小模板（lumi.conf={}）供本地 API 克隆结构
+          $seed = Join-Path $env:APPDATA 'RoxyBrowser\browser-cache\00000000000000000000000000000001'
+          New-Item -ItemType Directory -Force -Path $seed | Out-Null
+          $seedJson = Join-Path $env:RUNNER_TEMP 'roxy-seed.json'
+          [IO.File]::WriteAllText($seedJson, '{}')
+          node roxy-unlimited-windows/scripts/lumi.mjs enc $seedJson (Join-Path $seed 'lumi.conf')
+          $out = Join-Path $PWD 'roxy-api.log'
+          $err = Join-Path $PWD 'roxy-api.err.log'
+          $api = Start-Process node -ArgumentList 'roxy-unlimited-windows/scripts/roxy-api.mjs','--port','50001','--headless-default' `
+                 -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
+          Write-Host "roxy-api pid=$($api.Id)"
+          $ok = $false
+          for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 1
+            try {
+              $h = Invoke-RestMethod -Uri 'http://127.0.0.1:50001/health' -TimeoutSec 3
+              Write-Host "health: $($h | ConvertTo-Json -Compress)"
+              $ok = $true
+              break
+            } catch {}
+          }
+          try {
+            if (-not $ok) {
+              Get-Content $out -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+              Get-Content $err -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+              throw 'roxy-api did not become healthy'
+            }
+
+            Write-Host "=== protocol probe (Roxy environment + page fetch) ==="
+            python scripts/roxy_local_probe.py --api http://127.0.0.1:50001
+            if ($LASTEXITCODE -ne 0) { throw "probe failed: $LASTEXITCODE" }
+
+            Write-Host "=== full registration (provider fallback: tempmail.lol -> chat-tempmail -> cdk -> catchmail) ==="
+            @'
+          import json, os
+          cfg = json.load(open("config.example.json", encoding="utf-8"))
+          cfg["registration_driver"] = "roxy"
+          cfg["roxy_mode"] = "local"
+          cfg["roxy_api_base"] = "http://127.0.0.1:50001"
+          cfg["roxy_open_headless"] = True
+          cfg["roxy_keep_profile"] = True
+          cfg["roxy_os_choices"] = "Windows 11,Windows 10"
+          wanted_provider = (os.environ.get("EMAIL_PROVIDER") or "auto").strip().lower()
+          if wanted_provider == "luckmail_order":
+              cfg["email_provider"] = "luckmail"
+              cfg["luckmail_mode"] = "order"
+          elif wanted_provider == "luckmail_purchase":
+              cfg["email_provider"] = "luckmail_purchase"
+              cfg["luckmail_mode"] = "purchase"
+          elif wanted_provider == "luckmail_outlook":
+              cfg["email_provider"] = "luckmail_outlook"
+          elif wanted_provider and wanted_provider != "auto":
+              cfg["email_provider"] = wanted_provider
+          elif os.environ.get("TEMPMAIL_LOL_API_KEY"):
+              cfg["email_provider"] = "tempmaillol"
+          elif os.environ.get("TEMPMAIL_API_KEY"):
+              cfg["email_provider"] = "tempmail"
+          elif os.environ.get("CDK_IDENTITY_KEY"):
+              cfg["email_provider"] = "cdk"
+          else:
+              cfg["email_provider"] = "catchmail"
+          cfg["tempmaillol_api_key"] = os.environ.get("TEMPMAIL_LOL_API_KEY", "")
+          cfg["tempmail_api_key"] = os.environ.get("TEMPMAIL_API_KEY", "")
+          cfg["cdk_identity_key"] = os.environ.get("CDK_IDENTITY_KEY", "")
+          cfg["luckmail_api_key"] = os.environ.get("LUCKMAIL_API_KEY", "")
+          cfg["luckmail_api_secret"] = os.environ.get("LUCKMAIL_API_SECRET", "")
+          cfg["luckmail_project_code"] = os.environ.get("LUCKMAIL_PROJECT_CODE") or "muse"
+          cfg["luckmail_email_type"] = os.environ.get("LUCKMAIL_EMAIL_TYPE") or "ms_graph"
+          cfg["luckmail_domain"] = os.environ.get("LUCKMAIL_DOMAIN", "")
+          cfg["luckmail_specified_email"] = os.environ.get("LUCKMAIL_SPECIFIED_EMAIL", "")
+          cfg["twofa_test_email"] = os.environ.get("TWOFA_TEST_EMAIL", "")
+          cfg["twofa_test_password"] = os.environ.get("TWOFA_TEST_PASSWORD", "")
+          cfg["neon_database_url"] = os.environ.get("NEON_DATABASE_URL") or os.environ.get("DATABASE_URL", "")
+          cfg["enable_2fa"] = True
+          cfg["proxy"] = os.environ.get("PROXY", "")
+          pool = [x.strip() for x in os.environ.get("PROXY_POOL", "").splitlines() if x.strip() and not x.strip().startswith("#")]
+          cfg["proxy_pool"] = pool
+          cfg["batch_workers"] = max(1, int(os.environ.get("BATCH_WORKERS") or "1"))
+          cfg["batch_max_per_ip"] = max(1, int(os.environ.get("BATCH_MAX_PER_IP") or "6"))
+          cfg["keep_mailbox"] = True
+          cfg["otp_timeout"] = 240
+          json.dump(cfg, open("config.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          '@ | Set-Content -Encoding UTF8 make_config.py
+            $code = 1
+            try {
+              python make_config.py
+              $count = if ($env:BATCH_COUNT) { $env:BATCH_COUNT } else { '1' }
+              $workers = if ($env:BATCH_WORKERS) { $env:BATCH_WORKERS } else { '1' }
+              $maxPerIp = if ($env:BATCH_MAX_PER_IP) { $env:BATCH_MAX_PER_IP } else { '0' }
+              python example_register.py --count $count --workers $workers --max-per-ip $maxPerIp
+              $code = $LASTEXITCODE
+            } finally {
+              Remove-Item make_config.py, config.json -ErrorAction SilentlyContinue
+            }
+            if ($code -ne 0) { throw "registration failed: $code" }
+            Write-Host "=== profiles saved in SQLite ==="
+            python -m musepy.profiles --db data/profiles.sqlite3 list
+            if ($env:NEON_DATABASE_URL -or $env:DATABASE_URL) {
+              Write-Host "=== export profiles to remote database ==="
+              python -m musepy.neon_db export --db data/profiles.sqlite3
+            } else {
+              Write-Host "NEON_DATABASE_URL/DATABASE_URL not set; skip remote export"
+            }
+          } finally {
+            Get-Content $out -ErrorAction SilentlyContinue | Select-Object -Last 40 | ForEach-Object { Write-Host "roxy-api| $_" }
+            Get-Content $err -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Write-Host "roxy-api-err| $_" }
+            try { Invoke-RestMethod -Uri 'http://127.0.0.1:50001/browser/close_all' -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 5 | Out-Null } catch {}
+            try { Stop-Process -Id $api.Id -Force -ErrorAction SilentlyContinue } catch {}
+            Get-Process RoxyChrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: roxy-logs
+          path: |
+            roxy-api.log
+            roxy-api.err.log
+            data/profiles.sqlite3
+            data/registered_accounts.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Stop local Roxy API
+        if: always()
+        shell: pwsh
+        run: |
+          try { Invoke-RestMethod -Uri 'http://127.0.0.1:50001/browser/close_all' -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 5 | Out-Null } catch {}
+          Get-Process RoxyChrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

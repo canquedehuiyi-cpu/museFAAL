@@ -1,0 +1,8 @@
+config.json
+.env
+.env.local
+*.log
+__pycache__/
+data/
+*.sqlite3
+*.db
